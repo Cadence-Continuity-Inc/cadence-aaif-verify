@@ -71,8 +71,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"[FAIL] manifest.json: {msg_m}", file=sys.stderr)
         return 1
 
+    cases_list = manifest.get("cases", [])
+    expected_suite_digest = content_digest(cases_list)
+    if manifest.get("suite_digest") != expected_suite_digest:
+        print(
+            f"[FAIL] manifest.json: suite_digest_mismatch:expected={manifest.get('suite_digest')}:computed={expected_suite_digest}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if manifest.get("case_count") != len(cases_list):
+        print(
+            f"[FAIL] manifest.json: case_count_mismatch:declared={manifest.get('case_count')}:actual={len(cases_list)}",
+            file=sys.stderr,
+        )
+        return 1
+
     failures = 0
-    for entry in manifest.get("cases", []):
+    for entry in cases_list:
         p = in_dir / entry["file"]
         rec = json.loads(p.read_text(encoding="utf-8"))
         ok, errs = verify_receipt(rec)
