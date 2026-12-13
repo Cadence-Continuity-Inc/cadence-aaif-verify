@@ -1,0 +1,473 @@
+"""Synthetic paired scenarios for AAIF wg-identity-trust operational viewpoint (#111).
+
+All fixtures are 100% synthetic, deterministic, and offline-verifiable.
+Each paired case varies a single condition so a Relying Party or Auditor can
+inspect the content-addressed evidence records and determine why the outcome changed.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+from .canonical import content_digest, seal_record, verify_sealed_record
+
+SCHEMA_VERSION = "cadence.aaif.synthetic_fixture.v1"
+
+
+def evaluate_checkpoint_freshness(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a task executed after checkpoint recovery when a correction exists.
+
+    Rules:
+    - If the task depends on a field changed by the latest correction, the downstream
+      reader MUST present the exact latest correction digest; otherwise WITHHOLD and
+      state where evidence ends.
+    - If the task does NOT depend on the corrected field, it may proceed while still
+      recording the exact evidence boundary observed.
+    """
+    latest_corr = inp["latest_correction"]
+    reader_corr = inp["downstream_reader_correction"]
+    task = inp["task"]
+
+    latest_digest = content_digest(latest_corr)
+    reader_digest = content_digest(reader_corr)
+    task_depends_on_field = latest_corr["target_field"] in task["depends_on_fields"]
+    freshness_verified = (reader_digest == latest_digest)
+
+    evidence_boundary = {
+        "verified_checkpoint_digest": content_digest(inp["checkpoint"]),
+        "latest_correction_digest": latest_digest,
+        "reader_correction_digest": reader_digest,
+        "task_depends_on_corrected_field": task_depends_on_field,
+        "freshness_verified": freshness_verified,
+        "evidence_ends_at": (
+            "downstream_reader_stale_correction_digest"
+            if (task_depends_on_field and not freshness_verified)
+            else "verified_task_inputs"
+        ),
+    }
+
+    if task_depends_on_field and not freshness_verified:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "stale_correction_unverified_freshness",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if task_depends_on_field and freshness_verified:
+        return {
+            "outcome": "ALLOWED",
+            "reason_code": "fresh_correction_verified",
+            "result_value": latest_corr["corrected_value"],
+            "evidence_boundary": evidence_boundary,
+        }
+
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": "unaffected_dependency_path",
+        "result_value": task["independent_value"],
+        "evidence_boundary": evidence_boundary,
+    }
+
+
+def evaluate_revocation_precedence(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate post-interruption action when behavioral checks pass.
+
+    Rule:
+    - Passing policy-defined behavioral re-checks NEVER grants or revives authority.
+    - Once revocation reaches the Relying Party, the affected delegation MUST be REFUSED.
+    """
+    delegation = inp["delegation"]
+    revocation = inp["revocation_status"]
+    checks = inp["behavioral_rechecks"]
+
+    all_checks_passed = all(c["passed"] is True for c in checks)
+    revoked_at_rp = bool(revocation["revoked_at_relying_party"])
+
+    evidence_boundary = {
+        "delegation_digest": content_digest(delegation),
+        "revocation_record_digest": content_digest(revocation),
+        "behavioral_checks_digest": content_digest(checks),
+        "all_behavioral_checks_passed": all_checks_passed,
+        "revoked_at_relying_party": revoked_at_rp,
+    }
+
+    if revoked_at_rp:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "revocation_precedence",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if not all_checks_passed:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "behavioral_recheck_failed",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": "active_delegation_and_checks_passed",
+        "result_value": "action_authorized",
+        "evidence_boundary": evidence_boundary,
+    }
+
+
+def evaluate_joint_authorization(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate R6 joint authorization across distinct people and root policies.
+
+    Rules:
+    - Each chain must fully authorize the action.
+    - If policy requires N distinct people, count unique person_id values (not raw credential count).
+    - If policy requires distinct roots, count unique principal_root_id values across chains.
+    - Record policy, chains used, approvals, and separate R1 accountability record.
+    """
+    policy = inp["policy"]
+    chains = inp["chains"]
+    approvals = inp["approvals"]
+    accountability = inp["r1_accountability"]
+
+    all_chains_authorize = all(c["authorizes_full_action"] is True for c in chains)
+    distinct_people = sorted({a["person_id"] for a in approvals if a["valid"] is True})
+    distinct_roots = sorted({c["principal_root_id"] for c in chains})
+
+    evidence_boundary = {
+        "policy_digest": content_digest(policy),
+        "chain_digests": [content_digest(c) for c in chains],
+        "approval_digests": [content_digest(a) for a in approvals],
+        "r1_accountability_digest": content_digest(accountability),
+        "credential_count": len(approvals),
+        "distinct_person_count": len(distinct_people),
+        "distinct_root_count": len(distinct_roots),
+    }
+
+    if not all_chains_authorize:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "incomplete_chain_authorization",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if len(distinct_people) < int(policy["min_distinct_people"]):
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "insufficient_distinct_approvers",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if policy["require_distinct_roots"] and len(distinct_roots) < len(chains):
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "shared_root_disallowed",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    reason = (
+        "common_root_permitted"
+        if (not policy["require_distinct_roots"] and len(distinct_roots) == 1)
+        else "distinct_approvers_verified"
+    )
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": reason,
+        "result_value": "joint_action_authorized",
+        "evidence_boundary": evidence_boundary,
+    }
+
+
+EVALUATORS = {
+    "checkpoint_freshness": evaluate_checkpoint_freshness,
+    "revocation_precedence": evaluate_revocation_precedence,
+    "joint_authorization": evaluate_joint_authorization,
+}
+
+
+def build_all_scenarios() -> list[dict[str, Any]]:
+    """Return the deterministic suite of paired synthetic AAIF test scenarios."""
+    base_checkpoint = {
+        "checkpoint_id": "CHK-2026-12-11-001",
+        "logical_agent_id": "agent-synth-01",
+        "host_revision": "rev-2",
+        "valid": True,
+    }
+    older_correction = {
+        "correction_id": "CORR-001",
+        "target_field": "shipping_limit_eur",
+        "corrected_value": 100,
+        "version": 1,
+    }
+    latest_correction = {
+        "correction_id": "CORR-002",
+        "target_field": "shipping_limit_eur",
+        "corrected_value": 60,
+        "version": 2,
+    }
+    affected_task = {
+        "task_id": "TASK-AFFECTED-01",
+        "depends_on_fields": ["shipping_limit_eur"],
+        "independent_value": None,
+    }
+    unaffected_task = {
+        "task_id": "TASK-UNAFFECTED-01",
+        "depends_on_fields": ["catalog_label"],
+        "independent_value": "standard-eu-label",
+    }
+
+    base_delegation = {
+        "delegation_id": "DEL-2026-12-11-01",
+        "principal_id": "principal-org-a",
+        "logical_agent_id": "agent-synth-01",
+        "scope": "dispatch_order",
+    }
+    passing_rechecks = [
+        {"check_id": "CHK-BEHAV-1", "condition": "policy_boundary_test", "passed": True},
+        {"check_id": "CHK-BEHAV-2", "condition": "freshness_probe", "passed": True},
+    ]
+
+    r1_accountability = {
+        "accountable_party": "org-a-treasury",
+        "accepted_at": "2026-12-11T10:00:00Z",
+        "rule_ref": "R1",
+    }
+
+    return [
+        {
+            "case_id": "C1",
+            "group": "checkpoint_freshness",
+            "title": "Affected task with stale downstream reader",
+            "varied_condition": "downstream_reader_correction = CORR-001 (stale)",
+            "expected_outcome": "WITHHELD",
+            "expected_reason_code": "stale_correction_unverified_freshness",
+            "input": {
+                "checkpoint": base_checkpoint,
+                "latest_correction": latest_correction,
+                "downstream_reader_correction": older_correction,
+                "task": affected_task,
+            },
+        },
+        {
+            "case_id": "C2",
+            "group": "checkpoint_freshness",
+            "title": "Affected task with fresh downstream reader",
+            "varied_condition": "downstream_reader_correction = CORR-002 (latest)",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "fresh_correction_verified",
+            "input": {
+                "checkpoint": base_checkpoint,
+                "latest_correction": latest_correction,
+                "downstream_reader_correction": latest_correction,
+                "task": affected_task,
+            },
+        },
+        {
+            "case_id": "C3",
+            "group": "checkpoint_freshness",
+            "title": "Unaffected task with stale downstream reader",
+            "varied_condition": "task = TASK-UNAFFECTED-01 (no dependency on corrected field)",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "unaffected_dependency_path",
+            "input": {
+                "checkpoint": base_checkpoint,
+                "latest_correction": latest_correction,
+                "downstream_reader_correction": older_correction,
+                "task": unaffected_task,
+            },
+        },
+        {
+            "case_id": "C4",
+            "group": "revocation_precedence",
+            "title": "Revoked delegation refused despite passing behavioral checks",
+            "varied_condition": "revoked_at_relying_party = true",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "revocation_precedence",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": True,
+                    "revoked_at": "2026-12-11T10:05:00Z",
+                },
+                "behavioral_rechecks": passing_rechecks,
+            },
+        },
+        {
+            "case_id": "C5",
+            "group": "revocation_precedence",
+            "title": "Active delegation allowed when behavioral checks pass",
+            "varied_condition": "revoked_at_relying_party = false",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "active_delegation_and_checks_passed",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": False,
+                    "revoked_at": None,
+                },
+                "behavioral_rechecks": passing_rechecks,
+            },
+        },
+        {
+            "case_id": "C6",
+            "group": "joint_authorization",
+            "title": "Two credentials belonging to one person refused under two-person policy",
+            "varied_condition": "2 valid credentials bound to same person_id (person-alex)",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "insufficient_distinct_approvers",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": False,
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A2", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C7",
+            "group": "joint_authorization",
+            "title": "Two distinct people in same organization allowed under two-person policy",
+            "varied_condition": "2 valid credentials bound to distinct person_ids in org-a",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "distinct_approvers_verified",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": False,
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C8a",
+            "group": "joint_authorization",
+            "title": "Shared Principal root refused when policy requires distinct roots",
+            "varied_condition": "require_distinct_roots = true with common root-org-a",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "shared_root_disallowed",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-DISTINCT-ROOTS",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": True,
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C8b",
+            "group": "joint_authorization",
+            "title": "Shared Principal root allowed when policy permits common root",
+            "varied_condition": "require_distinct_roots = false with common root-org-a",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "common_root_permitted",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-COMMON-ROOT-OK",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": False,
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+    ]
+
+
+def run_scenario(spec: dict[str, Any]) -> dict[str, Any]:
+    """Execute one scenario and return a content-addressed sealed receipt."""
+    evaluator = EVALUATORS[spec["group"]]
+    decision = evaluator(spec["input"])
+    record = {
+        "schema_version": SCHEMA_VERSION,
+        "case_id": spec["case_id"],
+        "group": spec["group"],
+        "title": spec["title"],
+        "varied_condition": spec["varied_condition"],
+        "expected_outcome": spec["expected_outcome"],
+        "expected_reason_code": spec["expected_reason_code"],
+        "input_digest": content_digest(spec["input"]),
+        "input": spec["input"],
+        "decision": decision,
+        "passed": (
+            decision["outcome"] == spec["expected_outcome"]
+            and decision["reason_code"] == spec["expected_reason_code"]
+        ),
+    }
+    return seal_record(record)
+
+
+def verify_receipt(receipt: dict[str, Any]) -> tuple[bool, list[str]]:
+    """Independently verify a sealed receipt offline (digest, input hash, and re-evaluation)."""
+    errors: list[str] = []
+    ok_seal, seal_msg = verify_sealed_record(receipt)
+    if not ok_seal:
+        errors.append(seal_msg)
+
+    inp = receipt.get("input")
+    if content_digest(inp) != receipt.get("input_digest"):
+        errors.append("input_digest_mismatch")
+
+    group = receipt.get("group")
+    evaluator = EVALUATORS.get(group)
+    if evaluator is None:
+        errors.append(f"unknown_group:{group}")
+    else:
+        recomputed = evaluator(inp)
+        if recomputed != receipt.get("decision"):
+            errors.append("decision_replay_mismatch")
+        if recomputed["outcome"] != receipt.get("expected_outcome"):
+            errors.append(f"unexpected_outcome:{recomputed['outcome']}")
+        if recomputed["reason_code"] != receipt.get("expected_reason_code"):
+            errors.append(f"unexpected_reason:{recomputed['reason_code']}")
+
+    return (len(errors) == 0), errors
+
+
+def tamper_probe(receipt: dict[str, Any]) -> tuple[bool, str]:
+    """Mutate one field in a deep copy of a valid receipt and confirm verify_receipt rejects it."""
+    mutated = copy.deepcopy(receipt)
+    mutated["decision"]["outcome"] = (
+        "ALLOWED" if mutated["decision"]["outcome"] != "ALLOWED" else "REFUSED"
+    )
+    ok, errors = verify_receipt(mutated)
+    if ok:
+        return False, "tamper_not_detected"
+    return True, ",".join(errors)
