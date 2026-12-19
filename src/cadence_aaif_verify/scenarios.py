@@ -122,21 +122,44 @@ def evaluate_joint_authorization(inp: dict[str, Any]) -> dict[str, Any]:
 
     Rules:
     - Each chain must fully authorize the action.
+    - Person distinctness relies on an explicitly named person_binding record
+      (binding_mode, distinctness_authority, linkability_scope, residual_risk).
+    - If person_binding is missing, stale, or incomparable with the approval
+      policy scope, the two-person check fails closed (REFUSED).
     - If policy requires N distinct people, count unique person_id values (not raw credential count).
     - If policy requires distinct roots, count unique principal_root_id values across chains.
-    - Record policy, chains used, approvals, and separate R1 accountability record.
+    - Record policy, person_binding, chains used, approvals, and separate R1 accountability record.
     """
     policy = inp["policy"]
     chains = inp["chains"]
     approvals = inp["approvals"]
     accountability = inp["r1_accountability"]
+    person_binding = inp.get("person_binding") or {}
 
     all_chains_authorize = all(c["authorizes_full_action"] is True for c in chains)
-    distinct_people = sorted({a["person_id"] for a in approvals if a["valid"] is True})
+    binding_current = (
+        person_binding.get("appointment_list_status") == "current_authenticated"
+        and bool(person_binding.get("binding_mode"))
+        and bool(person_binding.get("distinctness_authority"))
+        and bool(person_binding.get("linkability_scope"))
+        and bool(person_binding.get("residual_risk"))
+    )
+    valid_approvals = [a for a in approvals if a["valid"] is True]
+    bindings_comparable = binding_current and all(
+        bool(a.get("person_id")) and a.get("binding_policy_scope") == policy["policy_id"]
+        for a in valid_approvals
+    )
+    distinct_people = sorted({a["person_id"] for a in valid_approvals}) if bindings_comparable else []
     distinct_roots = sorted({c["principal_root_id"] for c in chains})
 
     evidence_boundary = {
         "policy_digest": content_digest(policy),
+        "person_binding_digest": content_digest(person_binding),
+        "binding_mode": person_binding.get("binding_mode"),
+        "distinctness_authority": person_binding.get("distinctness_authority"),
+        "linkability_scope": person_binding.get("linkability_scope"),
+        "residual_risk": person_binding.get("residual_risk"),
+        "appointment_list_status": person_binding.get("appointment_list_status"),
         "chain_digests": [content_digest(c) for c in chains],
         "approval_digests": [content_digest(a) for a in approvals],
         "r1_accountability_digest": content_digest(accountability),
@@ -149,6 +172,14 @@ def evaluate_joint_authorization(inp: dict[str, Any]) -> dict[str, Any]:
         return {
             "outcome": "REFUSED",
             "reason_code": "incomplete_chain_authorization",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if not bindings_comparable:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "incomparable_or_stale_person_binding",
             "result_value": None,
             "evidence_boundary": evidence_boundary,
         }
@@ -237,6 +268,16 @@ def build_all_scenarios() -> list[dict[str, Any]]:
         "rule_ref": "R1",
     }
 
+    def r10_person_binding(policy_id: str) -> dict[str, Any]:
+        return {
+            "binding_mode": "option_2_r10_appointer_policy_scoped",
+            "distinctness_authority": "r10-org-a-appointment-committee",
+            "appointment_list_version": "APPT-2026-12-15-v4",
+            "appointment_list_status": "current_authenticated",
+            "linkability_scope": f"policy_scoped_within_{policy_id}",
+            "residual_risk": "relies_on_appointer_enrollment_and_deduplication_plus_within_policy_linkability",
+        }
+
     return [
         {
             "case_id": "C1",
@@ -316,7 +357,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C6",
             "group": "joint_authorization",
             "title": "Two credentials belonging to one person refused under two-person policy",
-            "varied_condition": "2 valid credentials bound to same person_id (person-alex)",
+            "varied_condition": "2 valid credentials mapped by R10 appointer to same person_id (person-alex)",
             "expected_outcome": "REFUSED",
             "expected_reason_code": "insufficient_distinct_approvers",
             "input": {
@@ -325,13 +366,14 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "min_distinct_people": 2,
                     "require_distinct_roots": False,
                 },
+                "person_binding": r10_person_binding("POL-R6-TWO-PEOPLE"),
                 "chains": [
                     {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                     {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
                 ],
                 "approvals": [
-                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
-                    {"credential_id": "CRED-A2", "person_id": "person-alex", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "binding_policy_scope": "POL-R6-TWO-PEOPLE", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A2", "person_id": "person-alex", "binding_policy_scope": "POL-R6-TWO-PEOPLE", "org_id": "org-a", "valid": True},
                 ],
                 "r1_accountability": r1_accountability,
             },
@@ -340,7 +382,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C7",
             "group": "joint_authorization",
             "title": "Two distinct people in same organization allowed under two-person policy",
-            "varied_condition": "2 valid credentials bound to distinct person_ids in org-a",
+            "varied_condition": "2 valid credentials mapped by R10 appointer to distinct person_ids in org-a",
             "expected_outcome": "ALLOWED",
             "expected_reason_code": "distinct_approvers_verified",
             "input": {
@@ -349,13 +391,14 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "min_distinct_people": 2,
                     "require_distinct_roots": False,
                 },
+                "person_binding": r10_person_binding("POL-R6-TWO-PEOPLE"),
                 "chains": [
                     {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                     {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
                 ],
                 "approvals": [
-                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
-                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "binding_policy_scope": "POL-R6-TWO-PEOPLE", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "binding_policy_scope": "POL-R6-TWO-PEOPLE", "org_id": "org-a", "valid": True},
                 ],
                 "r1_accountability": r1_accountability,
             },
@@ -373,13 +416,14 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "min_distinct_people": 2,
                     "require_distinct_roots": True,
                 },
+                "person_binding": r10_person_binding("POL-R6-DISTINCT-ROOTS"),
                 "chains": [
                     {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                     {"chain_id": "CH-2", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                 ],
                 "approvals": [
-                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
-                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "binding_policy_scope": "POL-R6-DISTINCT-ROOTS", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "binding_policy_scope": "POL-R6-DISTINCT-ROOTS", "org_id": "org-a", "valid": True},
                 ],
                 "r1_accountability": r1_accountability,
             },
@@ -397,13 +441,94 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "min_distinct_people": 2,
                     "require_distinct_roots": False,
                 },
+                "person_binding": r10_person_binding("POL-R6-COMMON-ROOT-OK"),
                 "chains": [
                     {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                     {"chain_id": "CH-2", "principal_root_id": "root-org-a", "authorizes_full_action": True},
                 ],
                 "approvals": [
-                    {"credential_id": "CRED-A1", "person_id": "person-alex", "org_id": "org-a", "valid": True},
-                    {"credential_id": "CRED-B1", "person_id": "person-blair", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-A1", "person_id": "person-alex", "binding_policy_scope": "POL-R6-COMMON-ROOT-OK", "org_id": "org-a", "valid": True},
+                    {"credential_id": "CRED-B1", "person_id": "person-blair", "binding_policy_scope": "POL-R6-COMMON-ROOT-OK", "org_id": "org-a", "valid": True},
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C9a",
+            "group": "joint_authorization",
+            "title": "Same approver rotating keys refused under two-person policy",
+            "varied_condition": "CRED-A1-KEY-V2 rotated from CRED-A1-KEY-V1 preserves person-alex binding",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "insufficient_distinct_approvers",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": False,
+                },
+                "person_binding": r10_person_binding("POL-R6-TWO-PEOPLE"),
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-A1-KEY-V1",
+                        "person_id": "person-alex",
+                        "binding_policy_scope": "POL-R6-TWO-PEOPLE",
+                        "key_rotation_lineage": "alex-key-gen-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                    },
+                    {
+                        "credential_id": "CRED-A1-KEY-V2",
+                        "rotated_from_credential_id": "CRED-A1-KEY-V1",
+                        "person_id": "person-alex",
+                        "binding_policy_scope": "POL-R6-TWO-PEOPLE",
+                        "key_rotation_lineage": "alex-key-gen-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                    },
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C9b",
+            "group": "joint_authorization",
+            "title": "Rotated key paired with genuinely different approver allowed under two-person policy",
+            "varied_condition": "CRED-A1-KEY-V2 (person-alex) paired with CRED-B1-KEY-V1 (person-blair)",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "distinct_approvers_verified",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE",
+                    "min_distinct_people": 2,
+                    "require_distinct_roots": False,
+                },
+                "person_binding": r10_person_binding("POL-R6-TWO-PEOPLE"),
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-A1-KEY-V2",
+                        "rotated_from_credential_id": "CRED-A1-KEY-V1",
+                        "person_id": "person-alex",
+                        "binding_policy_scope": "POL-R6-TWO-PEOPLE",
+                        "key_rotation_lineage": "alex-key-gen-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                    },
+                    {
+                        "credential_id": "CRED-B1-KEY-V1",
+                        "person_id": "person-blair",
+                        "binding_policy_scope": "POL-R6-TWO-PEOPLE",
+                        "key_rotation_lineage": "blair-key-gen-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                    },
                 ],
                 "r1_accountability": r1_accountability,
             },

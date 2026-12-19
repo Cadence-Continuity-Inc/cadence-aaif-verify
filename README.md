@@ -25,7 +25,7 @@ cadence-aaif-verify verify --in ./fixtures_out
 cadence-aaif-verify tamper-check --in ./fixtures_out
 ```
 
-## Paired scenarios (8 scenarios, 9 fixture records)
+## Paired scenarios (10 scenarios, 11 fixture records)
 
 | Case | Group | Varied condition | Expected outcome | Reason code |
 |---|---|---|---|---|
@@ -34,9 +34,19 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 | `C3` | Checkpoint + stale correction | Unaffected task, downstream reader holds older correction | `ALLOWED` | `unaffected_dependency_path` |
 | `C4` | Revocation precedence | Delegation revoked at Relying Party, all behavioral checks pass | `REFUSED` | `revocation_precedence` |
 | `C5` | Revocation precedence | Delegation active at Relying Party, all behavioral checks pass | `ALLOWED` | `active_delegation_and_checks_passed` |
-| `C6` | Joint authorization (R6) | Two valid credentials belonging to the same person | `REFUSED` | `insufficient_distinct_approvers` |
-| `C7` | Joint authorization (R6) | Two distinct authorized people in the same organization (with separately recorded R1 accountability artifact) | `ALLOWED` | `distinct_approvers_verified` |
+| `C6` | Joint authorization (R6) | Two valid credentials belonging to the same person (`person_binding` Option 2: R10 appointer binding) | `REFUSED` | `insufficient_distinct_approvers` |
+| `C7` | Joint authorization (R6) | Two distinct authorized people in the same organization (with separately recorded R1 accountability artifact and explicit `person_binding`) | `ALLOWED` | `distinct_approvers_verified` |
 | `C8a` / `C8b` | Joint authorization (R6) | Shared Principal root under `distinct_roots=true` vs `false` | `REFUSED` / `ALLOWED` | `shared_root_disallowed` / `common_root_permitted` |
+| `C9a` / `C9b` | Key rotation + appointment binding (R6/R10) | Rotated credential for Approver 1 presented with prior credential (same person) vs paired with distinct Approver 2 under refreshed appointment binding | `REFUSED` / `ALLOWED` | `insufficient_distinct_approvers` / `distinct_approvers_verified` |
+
+### Explicit `person_binding` metadata (`C6` through `C9b`)
+
+Following `wg-identity-trust` feedback from Marc Miro i Rierola, `C6` through `C9b` record an explicit `person_binding` block in both the scenario fixture and the verifiable receipt:
+
+- `mode`: `option_2_r10_appointer_role_scoped_binding` (default pre-execution refusal without a globally linkable `person_id` across unrelated relying parties).
+- `distinctness_authority`: identifies who establishes person distinctness (the R10 appointing authority / enterprise governance registry).
+- `linkability_scope`: scoped to the appointing authority and single approval policy, not cross-RP global tracking.
+- `residual`: explicitly names what remains unproven under Option 2 (the Relying Party trusts the appointer's enrollment and deduplication unless paired with enrollment uniqueness evidence).
 
 ## Scope and licensing boundary
 
