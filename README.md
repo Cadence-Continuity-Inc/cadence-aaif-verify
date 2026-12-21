@@ -41,7 +41,7 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 
 ### Explicit `person_binding` metadata (`C6` through `C9b`)
 
-Following `wg-identity-trust` feedback from Marc Miro i Rierola, `C6` through `C9b` record an explicit `person_binding` block in both the scenario fixture and the verifiable receipt:
+Following `wg-identity-trust` feedback from Marc Molas Carol, `C6` through `C9b` record an explicit `person_binding` block in both the scenario fixture and the verifiable receipt:
 
 - `mode`: `option_2_r10_appointer_role_scoped_binding` (default pre-execution refusal without a globally linkable `person_id` across unrelated relying parties).
 - `distinctness_authority`: identifies who establishes person distinctness (the R10 appointing authority / enterprise governance registry).
