@@ -213,10 +213,138 @@ def evaluate_joint_authorization(inp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def evaluate_uniqueness_attestation(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate R6/R11 vendor-neutral uniqueness-attestation joint authorization.
+
+    Rules:
+    - Holds the appointment list version and verifier fixed across the paired cases.
+    - Tracks list age (R11) and each entry's attestation age separately so a stale
+      list and a stale entry attestation produce distinct refusal reasons.
+    - Enforces max_list_age_seconds and max_attestation_age_seconds from the
+      Relying Party's approval policy (never letting the verifier set its own limit).
+    - Refuses with distinct reason codes for missing attestation, stale attestation,
+      stale/unreadable list, or fewer distinct verified people than required.
+    """
+    policy = inp["policy"]
+    appointment_list = inp.get("appointment_list") or {}
+    chains = inp["chains"]
+    approvals = inp["approvals"]
+    accountability = inp["r1_accountability"]
+
+    all_chains_authorize = all(c["authorizes_full_action"] is True for c in chains)
+    max_list_age = int(policy["max_list_age_seconds"])
+    max_att_age = int(policy["max_attestation_age_seconds"])
+    list_age = appointment_list.get("list_age_seconds")
+    list_current = (
+        appointment_list.get("appointment_list_status") == "current_authenticated"
+        and isinstance(list_age, int)
+        and list_age <= max_list_age
+    )
+
+    valid_approvals = [a for a in approvals if a["valid"] is True]
+    entry_ages: dict[str, int | None] = {}
+    missing_creds: list[str] = []
+    stale_creds: list[str] = []
+    resolved_subjects: list[str] = []
+    verifier_ids: set[str] = set()
+
+    for a in valid_approvals:
+        cid = a["credential_id"]
+        att = a.get("uniqueness_attestation")
+        if not isinstance(att, dict) or not att.get("unique_subject_id"):
+            entry_ages[cid] = None
+            missing_creds.append(cid)
+            continue
+        age = att.get("attestation_age_seconds")
+        entry_ages[cid] = age if isinstance(age, int) else None
+        if att.get("verifier_id"):
+            verifier_ids.add(str(att["verifier_id"]))
+        if not isinstance(age, int) or age > max_att_age:
+            stale_creds.append(cid)
+            continue
+        if att.get("policy_scope") != policy["policy_id"]:
+            stale_creds.append(cid)
+            continue
+        resolved_subjects.append(str(att["unique_subject_id"]))
+
+    distinct_subjects = sorted(set(resolved_subjects))
+
+    evidence_boundary = {
+        "policy_digest": content_digest(policy),
+        "appointment_list_digest": content_digest(appointment_list),
+        "appointment_list_version": appointment_list.get("appointment_list_version"),
+        "appointment_list_status": appointment_list.get("appointment_list_status"),
+        "appointment_list_age_seconds": list_age,
+        "max_list_age_seconds": max_list_age,
+        "entry_attestation_ages_seconds": entry_ages,
+        "max_attestation_age_seconds": max_att_age,
+        "missing_attestation_credentials": missing_creds,
+        "stale_attestation_credentials": stale_creds,
+        "binding_mode": appointment_list.get("binding_mode"),
+        "distinctness_authority": appointment_list.get("distinctness_authority"),
+        "verifier_ids": sorted(verifier_ids),
+        "linkability_scope": appointment_list.get("linkability_scope"),
+        "residual_risk": appointment_list.get("residual_risk"),
+        "chain_digests": [content_digest(c) for c in chains],
+        "approval_digests": [content_digest(a) for a in approvals],
+        "r1_accountability_digest": content_digest(accountability),
+        "credential_count": len(approvals),
+        "distinct_unique_subject_count": len(distinct_subjects),
+    }
+
+    if not all_chains_authorize:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "incomplete_chain_authorization",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if not list_current:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "appointment_list_stale_or_unreadable",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if missing_creds:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "attestation_missing",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if stale_creds:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "attestation_stale",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if len(distinct_subjects) < int(policy["min_distinct_people"]):
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "insufficient_distinct_approvers",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": "distinct_attested_approvers_verified",
+        "result_value": "joint_action_authorized",
+        "evidence_boundary": evidence_boundary,
+    }
+
+
 EVALUATORS = {
     "checkpoint_freshness": evaluate_checkpoint_freshness,
     "revocation_precedence": evaluate_revocation_precedence,
     "joint_authorization": evaluate_joint_authorization,
+    "uniqueness_attestation": evaluate_uniqueness_attestation,
 }
 
 
@@ -528,6 +656,221 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         "key_rotation_lineage": "blair-key-gen-1",
                         "org_id": "org-a",
                         "valid": True,
+                    },
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C10a",
+            "group": "uniqueness_attestation",
+            "title": "Two distinct people with current uniqueness attestations allowed for 30,000 payment",
+            "varied_condition": "CRED-1 -> U1 (current) and CRED-2 -> U2 (current) under RP policy max_attestation_age_seconds=86400",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "distinct_attested_approvers_verified",
+            "input": {
+                "action": {"type": "payment", "amount": 30000, "currency": "USD"},
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE-ATTESTED",
+                    "min_distinct_people": 2,
+                    "max_list_age_seconds": 86400,
+                    "max_attestation_age_seconds": 86400,
+                },
+                "appointment_list": {
+                    "appointment_list_version": "APPT-2026-12-21-v5",
+                    "appointment_list_status": "current_authenticated",
+                    "list_age_seconds": 3600,
+                    "binding_mode": "vendor_neutral_verifier_uniqueness_attestation",
+                    "distinctness_authority": "verifier-uniqueness-01",
+                    "linkability_scope": "policy_scoped_within_POL-R6-TWO-PEOPLE-ATTESTED",
+                    "residual_risk": "relies_on_verifier_accuracy_accountability_and_enrollment_liveness_not_approval_time_presence",
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U1",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1200,
+                        },
+                    },
+                    {
+                        "credential_id": "CRED-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U2",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1800,
+                        },
+                    },
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C10b",
+            "group": "uniqueness_attestation",
+            "title": "One person presenting two credentials refused via verifier uniqueness attestation",
+            "varied_condition": "CRED-1 -> U1 and CRED-2 -> U1 (both resolve to one distinct approver)",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "insufficient_distinct_approvers",
+            "input": {
+                "action": {"type": "payment", "amount": 30000, "currency": "USD"},
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE-ATTESTED",
+                    "min_distinct_people": 2,
+                    "max_list_age_seconds": 86400,
+                    "max_attestation_age_seconds": 86400,
+                },
+                "appointment_list": {
+                    "appointment_list_version": "APPT-2026-12-21-v5",
+                    "appointment_list_status": "current_authenticated",
+                    "list_age_seconds": 3600,
+                    "binding_mode": "vendor_neutral_verifier_uniqueness_attestation",
+                    "distinctness_authority": "verifier-uniqueness-01",
+                    "linkability_scope": "policy_scoped_within_POL-R6-TWO-PEOPLE-ATTESTED",
+                    "residual_risk": "relies_on_verifier_accuracy_accountability_and_enrollment_liveness_not_approval_time_presence",
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U1",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1200,
+                        },
+                    },
+                    {
+                        "credential_id": "CRED-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U1",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1800,
+                        },
+                    },
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C10c",
+            "group": "uniqueness_attestation",
+            "title": "Second approval missing uniqueness attestation refused with distinct reason",
+            "varied_condition": "CRED-2 has no uniqueness_attestation while list remains current (3600s)",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "attestation_missing",
+            "input": {
+                "action": {"type": "payment", "amount": 30000, "currency": "USD"},
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE-ATTESTED",
+                    "min_distinct_people": 2,
+                    "max_list_age_seconds": 86400,
+                    "max_attestation_age_seconds": 86400,
+                },
+                "appointment_list": {
+                    "appointment_list_version": "APPT-2026-12-21-v5",
+                    "appointment_list_status": "current_authenticated",
+                    "list_age_seconds": 3600,
+                    "binding_mode": "vendor_neutral_verifier_uniqueness_attestation",
+                    "distinctness_authority": "verifier-uniqueness-01",
+                    "linkability_scope": "policy_scoped_within_POL-R6-TWO-PEOPLE-ATTESTED",
+                    "residual_risk": "relies_on_verifier_accuracy_accountability_and_enrollment_liveness_not_approval_time_presence",
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U1",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1200,
+                        },
+                    },
+                    {
+                        "credential_id": "CRED-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": None,
+                    },
+                ],
+                "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C10d",
+            "group": "uniqueness_attestation",
+            "title": "Second approval with stale uniqueness attestation refused separately from list age",
+            "varied_condition": "CRED-2 attestation_age_seconds=172800 (>86400 policy limit) while list_age_seconds=3600 (current)",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "attestation_stale",
+            "input": {
+                "action": {"type": "payment", "amount": 30000, "currency": "USD"},
+                "policy": {
+                    "policy_id": "POL-R6-TWO-PEOPLE-ATTESTED",
+                    "min_distinct_people": 2,
+                    "max_list_age_seconds": 86400,
+                    "max_attestation_age_seconds": 86400,
+                },
+                "appointment_list": {
+                    "appointment_list_version": "APPT-2026-12-21-v5",
+                    "appointment_list_status": "current_authenticated",
+                    "list_age_seconds": 3600,
+                    "binding_mode": "vendor_neutral_verifier_uniqueness_attestation",
+                    "distinctness_authority": "verifier-uniqueness-01",
+                    "linkability_scope": "policy_scoped_within_POL-R6-TWO-PEOPLE-ATTESTED",
+                    "residual_risk": "relies_on_verifier_accuracy_accountability_and_enrollment_liveness_not_approval_time_presence",
+                },
+                "chains": [
+                    {"chain_id": "CH-1", "principal_root_id": "root-org-a", "authorizes_full_action": True},
+                    {"chain_id": "CH-2", "principal_root_id": "root-org-b", "authorizes_full_action": True},
+                ],
+                "approvals": [
+                    {
+                        "credential_id": "CRED-1",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U1",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 1200,
+                        },
+                    },
+                    {
+                        "credential_id": "CRED-2",
+                        "org_id": "org-a",
+                        "valid": True,
+                        "uniqueness_attestation": {
+                            "verifier_id": "verifier-uniqueness-01",
+                            "unique_subject_id": "U2",
+                            "policy_scope": "POL-R6-TWO-PEOPLE-ATTESTED",
+                            "attestation_age_seconds": 172800,
+                        },
                     },
                 ],
                 "r1_accountability": r1_accountability,

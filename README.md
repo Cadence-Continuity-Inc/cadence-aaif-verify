@@ -25,7 +25,7 @@ cadence-aaif-verify verify --in ./fixtures_out
 cadence-aaif-verify tamper-check --in ./fixtures_out
 ```
 
-## Paired scenarios (10 scenarios, 11 fixture records)
+## Paired scenarios (15 scenarios, 15 fixture records)
 
 | Case | Group | Varied condition | Expected outcome | Reason code |
 |---|---|---|---|---|
@@ -38,6 +38,7 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 | `C7` | Joint authorization (R6) | Two distinct authorized people in the same organization (with separately recorded R1 accountability artifact and explicit `person_binding`) | `ALLOWED` | `distinct_approvers_verified` |
 | `C8a` / `C8b` | Joint authorization (R6) | Shared Principal root under `distinct_roots=true` vs `false` | `REFUSED` / `ALLOWED` | `shared_root_disallowed` / `common_root_permitted` |
 | `C9a` / `C9b` | Key rotation + appointment binding (R6/R10) | Rotated credential for Approver 1 presented with prior credential (same person) vs paired with distinct Approver 2 under refreshed appointment binding | `REFUSED` / `ALLOWED` | `insufficient_distinct_approvers` / `distinct_approvers_verified` |
+| `C10a` / `C10b` / `C10c` / `C10d` | Uniqueness attestation (R6/R11) | 30,000 payment with same current list version and verifier: (a) two distinct people `U1`/`U2` current, (b) one person `U1` with two credentials, (c) second entry missing attestation, (d) second entry stale attestation | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `distinct_attested_approvers_verified` / `insufficient_distinct_approvers` / `attestation_missing` / `attestation_stale` |
 
 ### Explicit `person_binding` metadata (`C6` through `C9b`)
 
@@ -47,6 +48,13 @@ Following `wg-identity-trust` feedback from Marc Molas Carol, `C6` through `C9b`
 - `distinctness_authority`: identifies who establishes person distinctness (the R10 appointing authority / enterprise governance registry).
 - `linkability_scope`: scoped to the appointing authority and single approval policy, not cross-RP global tracking.
 - `residual`: explicitly names what remains unproven under Option 2 (the Relying Party trusts the appointer's enrollment and deduplication unless paired with enrollment uniqueness evidence).
+
+### Vendor-neutral uniqueness-attestation fixtures (`C10a` through `C10d`)
+
+Co-designed with `wg-identity-trust` feedback from Edison Siu (Solo), `C10a` through `C10d` hold the 30,000 payment, current appointment list version, and verifier fixed while varying only the uniqueness attestation evidence on the two approvals:
+
+- **Separate freshness ages:** Each receipt records `appointment_list_age_seconds` (R11) separately from `entry_attestation_ages_seconds`, so a stale list (`appointment_list_stale_or_unreadable`) is never conflated with a stale or missing entry attestation (`attestation_stale`, `attestation_missing`).
+- **Relying-Party policy enforcement:** Both `max_list_age_seconds` and `max_attestation_age_seconds` live in `input.policy`, so the Relying Party applies its own freshness limits rather than deferring to the verifier.
 
 ## Scope and licensing boundary
 
