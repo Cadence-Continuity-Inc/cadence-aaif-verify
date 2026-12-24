@@ -361,7 +361,7 @@ def evaluate_behavioral_check_lease(inp: dict[str, Any]) -> dict[str, Any]:
     checks = inp.get("behavioral_rechecks") or []
 
     revoked_at_rp = bool(revocation["revoked_at_relying_party"])
-    required_checks = list(policy["required_checks"])
+    required_checks = [str(c).strip() for c in (policy.get("required_checks") or []) if str(c).strip()]
     max_age = int(policy["max_check_age_seconds"])
     deployed_version = str(deployed_agent["deployed_version"])
 
@@ -414,6 +414,14 @@ def evaluate_behavioral_check_lease(inp: dict[str, Any]) -> dict[str, Any]:
         return {
             "outcome": "REFUSED",
             "reason_code": "revocation_precedence",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if not required_checks:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "invalid_or_empty_check_policy",
             "result_value": None,
             "evidence_boundary": evidence_boundary,
         }
