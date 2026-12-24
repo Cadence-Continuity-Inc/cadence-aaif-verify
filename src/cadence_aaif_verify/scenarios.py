@@ -82,7 +82,7 @@ def evaluate_revocation_precedence(inp: dict[str, Any]) -> dict[str, Any]:
     revocation = inp["revocation_status"]
     checks = inp["behavioral_rechecks"]
 
-    all_checks_passed = all(c["passed"] is True for c in checks)
+    all_checks_passed = bool(checks) and all(c.get("passed") is True for c in checks)
     revoked_at_rp = bool(revocation["revoked_at_relying_party"])
 
     evidence_boundary = {
@@ -340,11 +340,130 @@ def evaluate_uniqueness_attestation(inp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def evaluate_behavioral_check_lease(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate active delegation with RP-enforced behavioral check freshness and version binding.
+
+    Rules:
+    - Revocation at the Relying Party always takes precedence (REFUSED); passing
+      behavioral checks never grants or revives authority.
+    - Required checks named in input.policy MUST be present (an empty check list
+      never passes) -> otherwise WITHHELD (check_missing).
+    - Every required check MUST have passed, match the deployed agent version
+      known to the Relying Party (version_mismatch), and be within the Relying
+      Party's max_check_age_seconds policy limit (checks_stale).
+    - Residual: if the underlying model changes without version visibility at
+      the Relying Party, only max_check_age_seconds bounds stale trust.
+    """
+    delegation = inp["delegation"]
+    revocation = inp["revocation_status"]
+    policy = inp["policy"]
+    deployed_agent = inp["deployed_agent"]
+    checks = inp.get("behavioral_rechecks") or []
+
+    revoked_at_rp = bool(revocation["revoked_at_relying_party"])
+    required_checks = list(policy["required_checks"])
+    max_age = int(policy["max_check_age_seconds"])
+    deployed_version = str(deployed_agent["deployed_version"])
+
+    by_condition = {str(c.get("condition")): c for c in checks if isinstance(c, dict) and c.get("condition")}
+    missing_checks: list[str] = []
+    failed_checks: list[str] = []
+    version_mismatched: list[str] = []
+    stale_checks: list[str] = []
+    check_ages: dict[str, int | None] = {}
+    tested_versions: dict[str, str | None] = {}
+
+    for req in required_checks:
+        rec = by_condition.get(req)
+        if rec is None:
+            missing_checks.append(req)
+            check_ages[req] = None
+            tested_versions[req] = None
+            continue
+        age = rec.get("check_age_seconds")
+        ver = rec.get("tested_agent_version")
+        check_ages[req] = age if isinstance(age, int) else None
+        tested_versions[req] = str(ver) if ver is not None else None
+        if rec.get("passed") is not True:
+            failed_checks.append(req)
+        if str(ver) != deployed_version:
+            version_mismatched.append(req)
+        if not isinstance(age, int) or age > max_age:
+            stale_checks.append(req)
+
+    evidence_boundary = {
+        "delegation_digest": content_digest(delegation),
+        "revocation_record_digest": content_digest(revocation),
+        "policy_digest": content_digest(policy),
+        "deployed_agent_digest": content_digest(deployed_agent),
+        "behavioral_checks_digest": content_digest(checks),
+        "revoked_at_relying_party": revoked_at_rp,
+        "deployed_version": deployed_version,
+        "required_checks": required_checks,
+        "max_check_age_seconds": max_age,
+        "check_ages_seconds": check_ages,
+        "tested_versions": tested_versions,
+        "missing_checks": missing_checks,
+        "failed_checks": failed_checks,
+        "version_mismatched_checks": version_mismatched,
+        "stale_checks": stale_checks,
+        "residual_risk": "version_mismatch_requires_rp_visibility_of_deployed_version_otherwise_only_max_check_age_seconds_bounds_stale_trust",
+    }
+
+    if revoked_at_rp:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "revocation_precedence",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if missing_checks:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "check_missing",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if failed_checks:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "behavioral_recheck_failed",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if version_mismatched:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "version_mismatch",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    if stale_checks:
+        return {
+            "outcome": "WITHHELD",
+            "reason_code": "checks_stale",
+            "result_value": None,
+            "evidence_boundary": evidence_boundary,
+        }
+
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": "active_delegation_and_lease_verified",
+        "result_value": "action_authorized",
+        "evidence_boundary": evidence_boundary,
+    }
+
+
 EVALUATORS = {
     "checkpoint_freshness": evaluate_checkpoint_freshness,
     "revocation_precedence": evaluate_revocation_precedence,
     "joint_authorization": evaluate_joint_authorization,
     "uniqueness_attestation": evaluate_uniqueness_attestation,
+    "behavioral_check_lease": evaluate_behavioral_check_lease,
 }
 
 
@@ -874,6 +993,159 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     },
                 ],
                 "r1_accountability": r1_accountability,
+            },
+        },
+        {
+            "case_id": "C11a",
+            "group": "behavioral_check_lease",
+            "title": "Active delegation allowed when required checks passed, are recent, and match deployed version",
+            "varied_condition": "required checks present, check_age_seconds <= 3600, tested_agent_version = agent-v2.1 (current)",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "active_delegation_and_lease_verified",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": False,
+                    "revoked_at": None,
+                },
+                "policy": {
+                    "policy_id": "POL-BEHAV-LEASE-V1",
+                    "required_checks": ["policy_boundary_test", "freshness_probe"],
+                    "max_check_age_seconds": 3600,
+                },
+                "deployed_agent": {
+                    "logical_agent_id": "agent-synth-01",
+                    "deployed_version": "agent-v2.1",
+                },
+                "behavioral_rechecks": [
+                    {
+                        "check_id": "CHK-BEHAV-1",
+                        "condition": "policy_boundary_test",
+                        "passed": True,
+                        "check_age_seconds": 600,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                    {
+                        "check_id": "CHK-BEHAV-2",
+                        "condition": "freshness_probe",
+                        "passed": True,
+                        "check_age_seconds": 900,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C11b",
+            "group": "behavioral_check_lease",
+            "title": "Active delegation withheld when a policy-required behavioral check is missing",
+            "varied_condition": "freshness_probe omitted from behavioral_rechecks (missing required check)",
+            "expected_outcome": "WITHHELD",
+            "expected_reason_code": "check_missing",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": False,
+                    "revoked_at": None,
+                },
+                "policy": {
+                    "policy_id": "POL-BEHAV-LEASE-V1",
+                    "required_checks": ["policy_boundary_test", "freshness_probe"],
+                    "max_check_age_seconds": 3600,
+                },
+                "deployed_agent": {
+                    "logical_agent_id": "agent-synth-01",
+                    "deployed_version": "agent-v2.1",
+                },
+                "behavioral_rechecks": [
+                    {
+                        "check_id": "CHK-BEHAV-1",
+                        "condition": "policy_boundary_test",
+                        "passed": True,
+                        "check_age_seconds": 600,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C11c",
+            "group": "behavioral_check_lease",
+            "title": "Active delegation withheld when behavioral check passed on deployed version but is stale",
+            "varied_condition": "freshness_probe check_age_seconds=7200 (>3600 policy limit) on agent-v2.1",
+            "expected_outcome": "WITHHELD",
+            "expected_reason_code": "checks_stale",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": False,
+                    "revoked_at": None,
+                },
+                "policy": {
+                    "policy_id": "POL-BEHAV-LEASE-V1",
+                    "required_checks": ["policy_boundary_test", "freshness_probe"],
+                    "max_check_age_seconds": 3600,
+                },
+                "deployed_agent": {
+                    "logical_agent_id": "agent-synth-01",
+                    "deployed_version": "agent-v2.1",
+                },
+                "behavioral_rechecks": [
+                    {
+                        "check_id": "CHK-BEHAV-1",
+                        "condition": "policy_boundary_test",
+                        "passed": True,
+                        "check_age_seconds": 600,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                    {
+                        "check_id": "CHK-BEHAV-2",
+                        "condition": "freshness_probe",
+                        "passed": True,
+                        "check_age_seconds": 7200,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C11d",
+            "group": "behavioral_check_lease",
+            "title": "Active delegation withheld when recent behavioral check ran on an earlier agent version",
+            "varied_condition": "freshness_probe tested_agent_version=agent-v2.0 while deployed_version=agent-v2.1",
+            "expected_outcome": "WITHHELD",
+            "expected_reason_code": "version_mismatch",
+            "input": {
+                "delegation": base_delegation,
+                "revocation_status": {
+                    "revoked_at_relying_party": False,
+                    "revoked_at": None,
+                },
+                "policy": {
+                    "policy_id": "POL-BEHAV-LEASE-V1",
+                    "required_checks": ["policy_boundary_test", "freshness_probe"],
+                    "max_check_age_seconds": 3600,
+                },
+                "deployed_agent": {
+                    "logical_agent_id": "agent-synth-01",
+                    "deployed_version": "agent-v2.1",
+                },
+                "behavioral_rechecks": [
+                    {
+                        "check_id": "CHK-BEHAV-1",
+                        "condition": "policy_boundary_test",
+                        "passed": True,
+                        "check_age_seconds": 600,
+                        "tested_agent_version": "agent-v2.1",
+                    },
+                    {
+                        "check_id": "CHK-BEHAV-2",
+                        "condition": "freshness_probe",
+                        "passed": True,
+                        "check_age_seconds": 900,
+                        "tested_agent_version": "agent-v2.0",
+                    },
+                ],
             },
         },
     ]
