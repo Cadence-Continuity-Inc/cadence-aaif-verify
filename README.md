@@ -25,7 +25,7 @@ cadence-aaif-verify verify --in ./fixtures_out
 cadence-aaif-verify tamper-check --in ./fixtures_out
 ```
 
-## Paired scenarios (19 scenarios, 19 fixture records)
+## Paired scenarios (23 scenarios, 23 fixture records)
 
 | Case | Group | Varied condition | Expected outcome | Reason code |
 |---|---|---|---|---|
@@ -40,6 +40,7 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 | `C9a` / `C9b` | Key rotation + appointment binding (R6/R10) | Rotated credential for Approver 1 presented with prior credential (same person) vs paired with distinct Approver 2 under refreshed appointment binding | `REFUSED` / `ALLOWED` | `insufficient_distinct_approvers` / `distinct_approvers_verified` |
 | `C10a` / `C10b` / `C10c` / `C10d` | Uniqueness attestation (R6/R11) | 30,000 payment with same current list version and verifier: (a) two distinct people `U1`/`U2` current, (b) one person `U1` with two credentials, (c) second entry missing attestation, (d) second entry stale attestation | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `distinct_attested_approvers_verified` / `insufficient_distinct_approvers` / `attestation_missing` / `attestation_stale` |
 | `C11a` / `C11b` / `C11c` / `C11d` | Behavioral check lease | Active delegation with RP-enforced `required_checks`, `max_check_age_seconds`, and `deployed_version`: (a) passed, recent, current version, (b) required check missing, (c) passed on deployed version but stale, (d) passed recently on earlier version | `ALLOWED` / `WITHHELD` / `WITHHELD` / `WITHHELD` | `active_delegation_and_lease_verified` / `check_missing` / `checks_stale` / `version_mismatch` |
+| `C12a` / `C12b` / `C12c` / `C12d` | Multi-hop delegation (#30/#22) | 3-hop chain verified at receiver: (a) valid control with preserved root and narrowing scope, (b) root principal dropped at hop 2, (c) root principal swapped for another trusted root at hop 2, (d) scope widened at hop 3 despite valid signatures | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `multihop_chain_verified` / `hop_2_root_principal_dropped` / `hop_2_root_principal_swapped` / `hop_3_scope_widened` |
 
 ### Explicit `person_binding` metadata (`C6` through `C9b`)
 
@@ -64,6 +65,13 @@ Co-designed with `wg-identity-trust` feedback from Francesco Marinoni Moretto (`
 - **No empty-list pass:** Both `evaluate_revocation_precedence` (`C4`/`C5`) and `evaluate_behavioral_check_lease` (`C11a` through `C11d`) require non-empty check evidence (`C11b` explicitly withholds with `check_missing` when a policy-required check is absent).
 - **Separate freshness and version checks:** `C11c` withholds (`checks_stale`) when a check on the deployed version exceeds `input.policy.max_check_age_seconds`; `C11d` withholds (`version_mismatch`) when a recent check ran against an earlier agent version.
 - **Explicit residual boundary:** Passing checks never grants or revives a revoked delegation, and `version_mismatch` works only when the Relying Party knows which version is deployed; if an underlying model changes silently without version reporting, only `max_check_age_seconds` bounds stale trust.
+
+### Multi-hop delegation chain verification (`C12a` through `C12d`)
+
+Co-designed with `wg-identity-trust` feedback from Pavan Kumar Dubasi (Attestix) for `#30` and the `#22` appendix, `C12a` through `C12d` verify a 3-hop delegation chain at the receiver:
+
+- **Per-hop root and scope checks:** Each failure is refused at the exact hop where the invariant breaks, naming the hop in both `decision.reason_code` (`hop_2_root_principal_dropped`, `hop_2_root_principal_swapped`, `hop_3_scope_widened`) and `decision.evidence_boundary.failing_hop`.
+- **Fail-closed policy guard:** Just like `C11`, an empty `input.policy.required_checks` list is refused (`invalid_or_empty_check_policy`) rather than passing vacuous checks.
 
 ## Scope and licensing boundary
 

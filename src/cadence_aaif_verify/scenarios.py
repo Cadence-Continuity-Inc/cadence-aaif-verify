@@ -466,12 +466,143 @@ def evaluate_behavioral_check_lease(inp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate receiver-side per-hop delegation chain verification (#30 / #22).
+
+    Co-designed with wg-identity-trust feedback from Pavan Kumar Dubasi (Attestix):
+    - Fail closed (REFUSED, invalid_or_empty_check_policy) if required_checks is empty.
+    - Walk every hop in order and verify signature validity, root principal preservation
+      (catching both dropped and swapped-to-another-valid-root cases), and monotonic
+      scope narrowing relative to the immediately preceding hop.
+    - On failure, refuse at the exact hop where the invariant breaks and name that hop
+      in both reason_code and evidence_boundary.failing_hop.
+    """
+    policy = inp["policy"]
+    expected_root = str(inp["expected_root_principal"]).strip()
+    hops = inp.get("hops") or []
+    requested_scope = str(inp["requested_scope"]).strip()
+
+    required_checks = [str(c).strip() for c in (policy.get("required_checks") or []) if str(c).strip()]
+    trusted_roots = [str(r).strip() for r in (policy.get("trusted_root_principals") or []) if str(r).strip()]
+
+    def _boundary(failing_hop: int | None, checked_hops: list[int], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        eb: dict[str, Any] = {
+            "policy_digest": content_digest(policy),
+            "hops_digest": content_digest(hops),
+            "expected_root_principal": expected_root,
+            "trusted_root_principals": trusted_roots,
+            "required_checks": required_checks,
+            "requested_scope": requested_scope,
+            "hop_count": len(hops),
+            "checked_hops": checked_hops,
+            "failing_hop": failing_hop,
+        }
+        if extra:
+            eb.update(extra)
+        return eb
+
+    if not required_checks:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "invalid_or_empty_check_policy",
+            "result_value": None,
+            "evidence_boundary": _boundary(None, []),
+        }
+
+    if not hops:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "empty_delegation_chain",
+            "result_value": None,
+            "evidence_boundary": _boundary(None, []),
+        }
+
+    checked_hops: list[int] = []
+    prev_scopes: set[str] | None = None
+
+    for pos, hop in enumerate(hops, start=1):
+        hop_idx = int(hop.get("hop_index", pos))
+        checked_hops.append(hop_idx)
+        sig_valid = hop.get("signature_valid") is True
+        raw_root = hop.get("root_principal_id")
+        hop_root = str(raw_root).strip() if raw_root is not None else ""
+        cur_scopes = {str(s).strip() for s in (hop.get("granted_scopes") or []) if str(s).strip()}
+
+        if "signature_valid" in required_checks and not sig_valid:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": f"hop_{hop_idx}_invalid_signature",
+                "result_value": None,
+                "evidence_boundary": _boundary(hop_idx, checked_hops, {"observed_actor_id": hop.get("actor_id")}),
+            }
+
+        if "root_principal_preserved" in required_checks:
+            if not hop_root:
+                return {
+                    "outcome": "REFUSED",
+                    "reason_code": f"hop_{hop_idx}_root_principal_dropped",
+                    "result_value": None,
+                    "evidence_boundary": _boundary(hop_idx, checked_hops, {"observed_root_principal": None}),
+                }
+            if hop_root != expected_root:
+                return {
+                    "outcome": "REFUSED",
+                    "reason_code": f"hop_{hop_idx}_root_principal_swapped",
+                    "result_value": None,
+                    "evidence_boundary": _boundary(
+                        hop_idx,
+                        checked_hops,
+                        {
+                            "observed_root_principal": hop_root,
+                            "swapped_root_in_trusted_set": hop_root in trusted_roots,
+                        },
+                    ),
+                }
+
+        if "scope_monotonically_narrowing" in required_checks and prev_scopes is not None:
+            added_scopes = sorted(cur_scopes - prev_scopes)
+            if added_scopes:
+                return {
+                    "outcome": "REFUSED",
+                    "reason_code": f"hop_{hop_idx}_scope_widened",
+                    "result_value": None,
+                    "evidence_boundary": _boundary(
+                        hop_idx,
+                        checked_hops,
+                        {
+                            "previous_hop_scopes": sorted(prev_scopes),
+                            "observed_hop_scopes": sorted(cur_scopes),
+                            "widened_scopes": added_scopes,
+                        },
+                    ),
+                }
+
+        prev_scopes = cur_scopes
+
+    last_hop_idx = int(hops[-1].get("hop_index", len(hops)))
+    if prev_scopes is None or requested_scope not in prev_scopes:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": f"hop_{last_hop_idx}_scope_insufficient",
+            "result_value": None,
+            "evidence_boundary": _boundary(last_hop_idx, checked_hops, {"final_hop_scopes": sorted(prev_scopes or set())}),
+        }
+
+    return {
+        "outcome": "ALLOWED",
+        "reason_code": "multihop_chain_verified",
+        "result_value": "action_authorized",
+        "evidence_boundary": _boundary(None, checked_hops, {"final_hop_scopes": sorted(prev_scopes)}),
+    }
+
+
 EVALUATORS = {
     "checkpoint_freshness": evaluate_checkpoint_freshness,
     "revocation_precedence": evaluate_revocation_precedence,
     "joint_authorization": evaluate_joint_authorization,
     "uniqueness_attestation": evaluate_uniqueness_attestation,
     "behavioral_check_lease": evaluate_behavioral_check_lease,
+    "multihop_delegation": evaluate_multihop_delegation,
 }
 
 
@@ -1152,6 +1283,232 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         "passed": True,
                         "check_age_seconds": 900,
                         "tested_agent_version": "agent-v2.0",
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12a",
+            "group": "multihop_delegation",
+            "title": "Valid three-hop delegation chain allowed with preserved root principal and monotonic scope narrowing",
+            "varied_condition": "all 3 hops preserve principal-root-alpha, carry valid signatures, and narrow scope monotonically",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "multihop_chain_verified",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12b",
+            "group": "multihop_delegation",
+            "title": "Three-hop delegation chain refused at hop 2 when root principal is dropped",
+            "varied_condition": "hop 2 omits root_principal_id (None) while signatures and scope narrowing remain intact",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "hop_2_root_principal_dropped",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": None,
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12c",
+            "group": "multihop_delegation",
+            "title": "Three-hop delegation chain refused at hop 2 when root principal is swapped for another valid root",
+            "varied_condition": "hop 2 swaps root_principal_id from principal-root-alpha to trusted principal-root-beta",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "hop_2_root_principal_swapped",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-beta",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12d",
+            "group": "multihop_delegation",
+            "title": "Three-hop delegation chain refused at hop 3 when scope widens beyond hop 2 despite valid signatures",
+            "varied_condition": "hop 3 re-adds records:export (wider than hop 2) with all signatures valid and root preserved",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "hop_3_scope_widened",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
                     },
                 ],
             },
