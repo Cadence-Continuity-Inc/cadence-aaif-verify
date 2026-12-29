@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cadence-aaif-verify"
 version = "0.1.0"
-description = "Offline synthetic verification fixtures for AAIF wg-identity-trust operational viewpoint scenarios (checkpoint freshness, revocation precedence, and R6 joint authorization)."
+description = "Offline synthetic verification fixtures for AAIF wg-identity-trust operational viewpoint scenarios (checkpoint freshness, revocation precedence, joint authorization, attestation, behavioral leases, and multi-hop delegation)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "BSD-3-Clause"}
 authors = [
-  {name = "Dustin Reiser", email = "founder@cadence-continuity.com"}
+  {name = "Cadence Continuity Inc."}
 ]
 keywords = ["aaif", "identity", "trust", "delegation", "revocation", "verification"]
 classifiers = [

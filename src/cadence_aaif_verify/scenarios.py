@@ -467,15 +467,16 @@ def evaluate_behavioral_check_lease(inp: dict[str, Any]) -> dict[str, Any]:
 
 
 def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate receiver-side per-hop delegation chain verification (#30 / #22).
+    """Evaluate receiver-side per-hop delegation chain verification and originator authority liveness.
 
-    Co-designed with wg-identity-trust feedback from Pavan Kumar Dubasi (Attestix):
-    - Fail closed (REFUSED, invalid_or_empty_check_policy) if required_checks is empty.
-    - Walk every hop in order and verify signature validity, root principal preservation
-      (catching both dropped and swapped-to-another-valid-root cases), and monotonic
-      scope narrowing relative to the immediately preceding hop.
-    - On failure, refuse at the exact hop where the invariant breaks and name that hop
-      in both reason_code and evidence_boundary.failing_hop.
+    - C12a-C12d (informed by wg-identity-trust feedback from Pavan Kumar Dubasi / Attestix
+      for #30 and the #22 appendix): verify signature validity, root principal preservation
+      (catching both dropped and swapped-to-another-valid-root cases), and monotonic scope
+      narrowing relative to the immediately preceding hop, naming the failing hop on refusal.
+    - C12e-C12f (Cadence Continuity extension): when 'originator_authority_active' is required,
+      verify that the supplied synthetic originator_authority record is active and unexpired
+      at evaluated_at_epoch_s (inclusive boundary).
+    - Fail closed (REFUSED) if required_checks is empty or contains any unrecognized check name.
     """
     policy = inp["policy"]
     expected_root = str(inp["expected_root_principal"]).strip()
@@ -484,6 +485,12 @@ def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
 
     required_checks = [str(c).strip() for c in (policy.get("required_checks") or []) if str(c).strip()]
     trusted_roots = [str(r).strip() for r in (policy.get("trusted_root_principals") or []) if str(r).strip()]
+    known_checks = {
+        "root_principal_preserved",
+        "signature_valid",
+        "scope_monotonically_narrowing",
+        "originator_authority_active",
+    }
 
     def _boundary(failing_hop: int | None, checked_hops: list[int], extra: dict[str, Any] | None = None) -> dict[str, Any]:
         eb: dict[str, Any] = {
@@ -507,6 +514,15 @@ def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
             "reason_code": "invalid_or_empty_check_policy",
             "result_value": None,
             "evidence_boundary": _boundary(None, []),
+        }
+
+    unknown_checks = sorted(set(required_checks) - known_checks)
+    if unknown_checks:
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "unknown_required_check",
+            "result_value": None,
+            "evidence_boundary": _boundary(None, [], {"unknown_required_checks": unknown_checks}),
         }
 
     if not hops:
@@ -587,6 +603,43 @@ def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
             "result_value": None,
             "evidence_boundary": _boundary(last_hop_idx, checked_hops, {"final_hop_scopes": sorted(prev_scopes or set())}),
         }
+
+    if "originator_authority_active" in required_checks:
+        orig_auth = inp.get("originator_authority")
+        if not isinstance(orig_auth, dict):
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "root_originator_authority_missing",
+                "result_value": None,
+                "evidence_boundary": _boundary(None, checked_hops, {"originator_authority": None}),
+            }
+        auth_active = orig_auth.get("active") is True
+        valid_until = orig_auth.get("authority_valid_until_epoch_s")
+        eval_at = orig_auth.get("evaluated_at_epoch_s")
+        timestamps_valid = (
+            isinstance(valid_until, int)
+            and not isinstance(valid_until, bool)
+            and isinstance(eval_at, int)
+            and not isinstance(eval_at, bool)
+            and eval_at <= valid_until
+        )
+        if not auth_active or not timestamps_valid:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "root_originator_authority_expired",
+                "result_value": None,
+                "evidence_boundary": _boundary(
+                    None,
+                    checked_hops,
+                    {
+                        "final_hop_scopes": sorted(prev_scopes),
+                        "originator_authority_active": auth_active,
+                        "authority_valid_until_epoch_s": valid_until,
+                        "evaluated_at_epoch_s": eval_at,
+                        "termination_reason": orig_auth.get("termination_reason"),
+                    },
+                ),
+            }
 
     return {
         "outcome": "ALLOWED",
@@ -1513,6 +1566,132 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                 ],
             },
         },
+        {
+            "case_id": "C12e",
+            "group": "multihop_delegation",
+            "title": "Three-hop delegation chain refused when originating root principal authority expired after change of command",
+            "varied_condition": "all 3 hops preserve root, valid signatures, and monotonic scope narrowing, but originator_authority ended prior to evaluation",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "root_originator_authority_expired",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                        "originator_authority_active",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "originator_authority": {
+                    "active": False,
+                    "authority_valid_until_epoch_s": 1798200000,
+                    "evaluated_at_epoch_s": 1798286400,
+                    "termination_reason": "change_of_command_completed",
+                },
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12f",
+            "group": "multihop_delegation",
+            "title": "Three-hop delegation chain allowed when originating root principal authority remains active at evaluation time",
+            "varied_condition": "paired positive control for C12e with originator_authority active and evaluated within validity window",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "multihop_chain_verified",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                        "originator_authority_active",
+                    ],
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "originator_authority": {
+                    "active": True,
+                    "authority_valid_until_epoch_s": 1798372800,
+                    "evaluated_at_epoch_s": 1798286400,
+                    "termination_reason": None,
+                },
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
     ]
 
 
@@ -1567,12 +1746,23 @@ def verify_receipt(receipt: dict[str, Any]) -> tuple[bool, list[str]]:
 
 
 def tamper_probe(receipt: dict[str, Any]) -> tuple[bool, str]:
-    """Mutate one field in a deep copy of a valid receipt and confirm verify_receipt rejects it."""
-    mutated = copy.deepcopy(receipt)
-    mutated["decision"]["outcome"] = (
-        "ALLOWED" if mutated["decision"]["outcome"] != "ALLOWED" else "REFUSED"
+    """Verify baseline receipt, then test single-field decision and input mutations."""
+    base_ok, base_errors = verify_receipt(receipt)
+    if not base_ok:
+        return False, f"baseline_invalid:{','.join(base_errors)}"
+
+    mutated_out = copy.deepcopy(receipt)
+    mutated_out["decision"]["outcome"] = (
+        "ALLOWED" if mutated_out["decision"]["outcome"] != "ALLOWED" else "REFUSED"
     )
-    ok, errors = verify_receipt(mutated)
-    if ok:
-        return False, "tamper_not_detected"
-    return True, ",".join(errors)
+    ok_out, err_out = verify_receipt(mutated_out)
+    if ok_out:
+        return False, "decision_tamper_not_detected"
+
+    mutated_in = copy.deepcopy(receipt)
+    mutated_in["input"]["_tamper_probe"] = "mutated"
+    ok_in, err_in = verify_receipt(mutated_in)
+    if ok_in or "input_digest_mismatch" not in err_in:
+        return False, "input_tamper_not_detected"
+
+    return True, f"decision:{','.join(err_out)};input:{','.join(err_in)}"

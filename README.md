@@ -3,8 +3,10 @@
 Pure-Python, zero-runtime-dependency, offline synthetic verification fixtures for the
 AAIF `wg-identity-trust` operational viewpoint scenarios proposed in list message `#111`.
 
-Every scenario varies **one condition at a time** so a Relying Party or Auditor
-can determine from content-addressed records alone why an outcome changed.
+Every paired scenario varies **one condition at a time** (except `C12e`/`C12f`, which varies
+three synthetic authority fields together while `tests/test_c12_liveness.py` isolates each
+condition individually) so a Relying Party or Auditor can determine from content-addressed
+records alone why an outcome changed.
 
 ## Quick start
 
@@ -25,7 +27,7 @@ cadence-aaif-verify verify --in ./fixtures_out
 cadence-aaif-verify tamper-check --in ./fixtures_out
 ```
 
-## Paired scenarios (23 scenarios, 23 fixture records)
+## Paired scenarios (25 scenarios, 25 fixture records)
 
 | Case | Group | Varied condition | Expected outcome | Reason code |
 |---|---|---|---|---|
@@ -41,37 +43,39 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 | `C10a` / `C10b` / `C10c` / `C10d` | Uniqueness attestation (R6/R11) | 30,000 payment with same current list version and verifier: (a) two distinct people `U1`/`U2` current, (b) one person `U1` with two credentials, (c) second entry missing attestation, (d) second entry stale attestation | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `distinct_attested_approvers_verified` / `insufficient_distinct_approvers` / `attestation_missing` / `attestation_stale` |
 | `C11a` / `C11b` / `C11c` / `C11d` | Behavioral check lease | Active delegation with RP-enforced `required_checks`, `max_check_age_seconds`, and `deployed_version`: (a) passed, recent, current version, (b) required check missing, (c) passed on deployed version but stale, (d) passed recently on earlier version | `ALLOWED` / `WITHHELD` / `WITHHELD` / `WITHHELD` | `active_delegation_and_lease_verified` / `check_missing` / `checks_stale` / `version_mismatch` |
 | `C12a` / `C12b` / `C12c` / `C12d` | Multi-hop delegation (#30/#22) | 3-hop chain verified at receiver: (a) valid control with preserved root and narrowing scope, (b) root principal dropped at hop 2, (c) root principal swapped for another trusted root at hop 2, (d) scope widened at hop 3 despite valid signatures | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `multihop_chain_verified` / `hop_2_root_principal_dropped` / `hop_2_root_principal_swapped` / `hop_3_scope_widened` |
+| `C12e` / `C12f` | Originator authority liveness (Cadence extension) | 3-hop chain with `originator_authority_active` required: (e) intact chain refused when originating root principal authority expired after change of command, (f) paired control with active originator authority | `REFUSED` / `ALLOWED` | `root_originator_authority_expired` / `multihop_chain_verified` |
 
 ### Explicit `person_binding` metadata (`C6` through `C9b`)
 
 Following `wg-identity-trust` feedback from Marc Molas Carol, `C6` through `C9b` record an explicit `person_binding` block in both the scenario fixture and the verifiable receipt:
 
-- `mode`: `option_2_r10_appointer_role_scoped_binding` (default pre-execution refusal without a globally linkable `person_id` across unrelated relying parties).
+- `binding_mode`: `option_2_r10_appointer_policy_scoped` (default pre-execution refusal without a globally linkable `person_id` across unrelated relying parties).
 - `distinctness_authority`: identifies who establishes person distinctness (the R10 appointing authority / enterprise governance registry).
 - `linkability_scope`: scoped to the appointing authority and single approval policy, not cross-RP global tracking.
-- `residual`: explicitly names what remains unproven under Option 2 (the Relying Party trusts the appointer's enrollment and deduplication unless paired with enrollment uniqueness evidence).
+- `residual_risk`: explicitly names what remains unproven under Option 2 (the Relying Party trusts the appointer's enrollment and deduplication unless paired with enrollment uniqueness evidence).
 
 ### Vendor-neutral uniqueness-attestation fixtures (`C10a` through `C10d`)
 
-Co-designed with `wg-identity-trust` feedback from Edison Siu (Solo), `C10a` through `C10d` hold the 30,000 payment, current appointment list version, and verifier fixed while varying only the uniqueness attestation evidence on the two approvals:
+Informed by `wg-identity-trust` feedback from Edison Siu (Solo), `C10a` through `C10d` hold the 30,000 payment, current appointment list version, and verifier fixed while varying only the uniqueness attestation evidence on the two approvals:
 
 - **Separate freshness ages:** Each receipt records `appointment_list_age_seconds` (R11) separately from `entry_attestation_ages_seconds`, so a stale list (`appointment_list_stale_or_unreadable`) is never conflated with a stale or missing entry attestation (`attestation_stale`, `attestation_missing`).
 - **Relying-Party policy enforcement:** Both `max_list_age_seconds` and `max_attestation_age_seconds` live in `input.policy`, so the Relying Party applies its own freshness limits rather than deferring to the verifier.
 
 ### Behavioral check verification leases (`C11a` through `C11d`)
 
-Co-designed with `wg-identity-trust` feedback from Francesco Marinoni Moretto (`draft-marinonimoretto-verification-lease`), `C11a` through `C11d` hold the active delegation fixed while enforcing Relying-Party freshness and version checks on behavioral re-checks:
+Informed by `wg-identity-trust` feedback from Francesco Marinoni Moretto (`draft-marinonimoretto-verification-lease`), `C11a` through `C11d` hold the active delegation fixed while enforcing Relying-Party freshness and version checks on behavioral re-checks:
 
 - **No empty-list pass:** Both `evaluate_revocation_precedence` (`C4`/`C5`) and `evaluate_behavioral_check_lease` (`C11a` through `C11d`) require non-empty check evidence (`C11b` explicitly withholds with `check_missing` when a policy-required check is absent).
 - **Separate freshness and version checks:** `C11c` withholds (`checks_stale`) when a check on the deployed version exceeds `input.policy.max_check_age_seconds`; `C11d` withholds (`version_mismatch`) when a recent check ran against an earlier agent version.
 - **Explicit residual boundary:** Passing checks never grants or revives a revoked delegation, and `version_mismatch` works only when the Relying Party knows which version is deployed; if an underlying model changes silently without version reporting, only `max_check_age_seconds` bounds stale trust.
 
-### Multi-hop delegation chain verification (`C12a` through `C12d`)
+### Multi-hop delegation chain verification (`C12a` through `C12d`) and originator liveness extension (`C12e` / `C12f`)
 
-Co-designed with `wg-identity-trust` feedback from Pavan Kumar Dubasi (Attestix) for `#30` and the `#22` appendix, `C12a` through `C12d` verify a 3-hop delegation chain at the receiver:
+Informed by `wg-identity-trust` feedback from Pavan Kumar Dubasi (Attestix) for `#30` and the `#22` appendix, `C12a` through `C12d` verify a 3-hop delegation chain at the receiver. `C12e` and `C12f` are a separate Cadence Continuity extension (prompted by Dustin Reiser's change-of-command and restart-recovery scenarios, with `C12f` added as the paired active-authority control):
 
-- **Per-hop root and scope checks:** Each failure is refused at the exact hop where the invariant breaks, naming the hop in both `decision.reason_code` (`hop_2_root_principal_dropped`, `hop_2_root_principal_swapped`, `hop_3_scope_widened`) and `decision.evidence_boundary.failing_hop`.
-- **Fail-closed policy guard:** Just like `C11`, an empty `input.policy.required_checks` list is refused (`invalid_or_empty_check_policy`) rather than passing vacuous checks.
+- **Per-hop root and scope checks (`C12a` through `C12d`):** Each failure is refused at the exact hop where the invariant breaks, naming the hop in both `decision.reason_code` (`hop_2_root_principal_dropped`, `hop_2_root_principal_swapped`, `hop_3_scope_widened`) and `decision.evidence_boundary.failing_hop`.
+- **Originator authority liveness (`C12e` / `C12f`):** When `originator_authority_active` is required by policy, an intact chain with valid signatures, preserved root, and narrowed scope is still refused (`root_originator_authority_expired`) if the supplied synthetic authority record is inactive (`active: false`) or expired (`evaluated_at_epoch_s > authority_valid_until_epoch_s`). The timestamp boundary `evaluated_at_epoch_s <= authority_valid_until_epoch_s` is inclusive (equality is allowed), `termination_reason` is descriptive only, and both status and `evaluated_at_epoch_s` come from the supplied synthetic record rather than a live Relying-Party clock or identity lookup. Note that `C12e` varies `active`, `authority_valid_until_epoch_s`, and `termination_reason` together relative to `C12f`; isolated single-condition tests in `tests/test_c12_liveness.py` verify each condition independently.
+- **Fail-closed policy guard:** Just like `C11`, an empty `input.policy.required_checks` list is refused (`invalid_or_empty_check_policy`), and any unrecognized check name in `required_checks` is refused (`unknown_required_check`) rather than silently skipped.
 
 ## Scope and licensing boundary
 
