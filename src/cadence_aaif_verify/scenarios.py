@@ -614,13 +614,76 @@ def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
                 "evidence_boundary": _boundary(None, checked_hops, {"originator_authority": None}),
             }
         auth_active = orig_auth.get("active") is True
+        auth_revoked = orig_auth.get("revoked") is True
+        revoked_at = orig_auth.get("revoked_at_epoch_s")
         valid_until = orig_auth.get("authority_valid_until_epoch_s")
         eval_at = orig_auth.get("evaluated_at_epoch_s")
+        status_checked_at = orig_auth.get("status_checked_at_epoch_s")
+        max_status_age = policy.get("max_status_age_seconds")
+
+        eval_at_valid = isinstance(eval_at, int) and not isinstance(eval_at, bool)
+        revoked_by_ts = (
+            eval_at_valid
+            and isinstance(revoked_at, int)
+            and not isinstance(revoked_at, bool)
+            and revoked_at <= eval_at
+        )
+        if auth_revoked or revoked_by_ts:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "root_originator_authority_revoked",
+                "result_value": None,
+                "evidence_boundary": _boundary(
+                    None,
+                    checked_hops,
+                    {
+                        "final_hop_scopes": sorted(prev_scopes),
+                        "originator_authority_active": auth_active,
+                        "originator_authority_revoked": True,
+                        "revoked_at_epoch_s": revoked_at,
+                        "status_checked_at_epoch_s": status_checked_at,
+                        "authority_valid_until_epoch_s": valid_until,
+                        "evaluated_at_epoch_s": eval_at,
+                        "termination_reason": orig_auth.get("termination_reason"),
+                    },
+                ),
+            }
+
+        if max_status_age is not None:
+            max_age_valid = (
+                isinstance(max_status_age, int)
+                and not isinstance(max_status_age, bool)
+                and max_status_age >= 0
+            )
+            checked_at_valid = (
+                eval_at_valid
+                and isinstance(status_checked_at, int)
+                and not isinstance(status_checked_at, bool)
+                and status_checked_at <= eval_at
+            )
+            status_age = (eval_at - status_checked_at) if checked_at_valid else None
+            if not max_age_valid or not checked_at_valid or status_age is None or status_age > max_status_age:
+                return {
+                    "outcome": "REFUSED",
+                    "reason_code": "root_originator_status_check_stale",
+                    "result_value": None,
+                    "evidence_boundary": _boundary(
+                        None,
+                        checked_hops,
+                        {
+                            "final_hop_scopes": sorted(prev_scopes),
+                            "status_checked_at_epoch_s": status_checked_at,
+                            "evaluated_at_epoch_s": eval_at,
+                            "status_age_seconds": status_age,
+                            "max_status_age_seconds": max_status_age,
+                        },
+                    ),
+                }
+
         timestamps_valid = (
             isinstance(valid_until, int)
             and not isinstance(valid_until, bool)
-            and isinstance(eval_at, int)
-            and not isinstance(eval_at, bool)
+            and eval_at_valid
             and eval_at <= valid_until
         )
         if not auth_active or not timestamps_valid:
@@ -1657,6 +1720,73 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "authority_valid_until_epoch_s": 1798372800,
                     "evaluated_at_epoch_s": 1798286400,
                     "termination_reason": None,
+                },
+                "hops": [
+                    {
+                        "hop_index": 1,
+                        "actor_id": "agent-orchestrator-1",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                            "records:export",
+                        ],
+                    },
+                    {
+                        "hop_index": 2,
+                        "actor_id": "agent-planner-2",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read",
+                            "records:read:summary",
+                        ],
+                    },
+                    {
+                        "hop_index": 3,
+                        "actor_id": "agent-worker-3",
+                        "root_principal_id": "principal-root-alpha",
+                        "signature_valid": True,
+                        "granted_scopes": [
+                            "records:read:summary",
+                        ],
+                    },
+                ],
+            },
+        },
+        {
+            "case_id": "C12g",
+            "group": "multihop_delegation",
+            "title": "Intact 3-hop chain refused when unexpired originator authority is revoked before execution",
+            "varied_condition": "originator_authority.revoked = true (revoked_at_epoch_s < evaluated_at_epoch_s < authority_valid_until_epoch_s, fresh status check within receiver max_status_age_seconds)",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "root_originator_authority_revoked",
+            "input": {
+                "policy": {
+                    "policy_id": "POL-MULTIHOP-V1",
+                    "required_checks": [
+                        "root_principal_preserved",
+                        "signature_valid",
+                        "scope_monotonically_narrowing",
+                        "originator_authority_active",
+                    ],
+                    "max_status_age_seconds": 60,
+                    "trusted_root_principals": [
+                        "principal-root-alpha",
+                        "principal-root-beta",
+                    ],
+                },
+                "expected_root_principal": "principal-root-alpha",
+                "requested_scope": "records:read:summary",
+                "originator_authority": {
+                    "active": False,
+                    "revoked": True,
+                    "revoked_at_epoch_s": 1798286340,
+                    "status_checked_at_epoch_s": 1798286370,
+                    "authority_valid_until_epoch_s": 1798372800,
+                    "evaluated_at_epoch_s": 1798286400,
+                    "termination_reason": "authority_revoked_prior_to_execution",
                 },
                 "hops": [
                     {
