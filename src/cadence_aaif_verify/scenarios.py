@@ -922,6 +922,393 @@ def evaluate_operational_change_separation(inp: dict[str, Any]) -> dict[str, Any
     }
 
 
+def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate C14a-C14d approval withdrawal, replacement (ABA), and fresh-request continuity.
+
+    All fields are supplied synthetic facts rather than live proof of event ordering,
+    cryptographic signer identity, or runtime enforcement. Displayed UI state and
+    server evaluation state are recorded separately so stale screens are never conflated
+    with poor reviewer judgment. The same rule applies identically to human and agent
+    requesters.
+    """
+    scope_note = (
+        "Evaluated strictly over supplied synthetic request, displayed UI, server, and "
+        "execution-ledger records; does not prove live event ordering, signer identity, "
+        "or runtime enforcement."
+    )
+
+    def _nonempty_str(val: Any) -> bool:
+        return isinstance(val, str) and bool(val.strip())
+
+    def _make_decision(
+        outcome: str,
+        reason_code: str,
+        *,
+        displayed_out: Any,
+        server_out: Any,
+        req_id: Any,
+        req_kind: Any,
+        target_id: Any,
+        target_version: Any,
+        bound_apr: Any,
+        current_apr: Any,
+        exec_count: int,
+        evidence_gap: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "outcome": outcome,
+            "reason_code": reason_code,
+            "result_value": exec_count if outcome == "ALLOWED" else None,
+            "evidence_boundary": {
+                "displayed_state": displayed_out,
+                "server_state": server_out,
+                "request_id": req_id,
+                "requester_kind": req_kind,
+                "target_id": target_id,
+                "target_version": target_version,
+                "bound_approval_instance_id": bound_apr,
+                "current_approval_instance_id": current_apr,
+                "synthetic_execution_count": exec_count,
+                "evidence_gap": evidence_gap,
+                "scope_note": scope_note,
+            },
+        }
+
+    if not isinstance(inp, dict):
+        return _make_decision(
+            "REFUSED",
+            "missing_or_invalid_approval_continuity_input",
+            displayed_out=None,
+            server_out=None,
+            req_id=None,
+            req_kind=None,
+            target_id=None,
+            target_version=None,
+            bound_apr=None,
+            current_apr=None,
+            exec_count=0,
+            evidence_gap="input_not_a_dict",
+        )
+
+    req = inp.get("request")
+    disp = inp.get("displayed_state")
+    srv = inp.get("server_state")
+    ledger = inp.get("execution_ledger")
+
+    prior_count = 0
+    if isinstance(ledger, dict) and type(ledger.get("prior_execution_count")) is int and ledger["prior_execution_count"] >= 0:
+        prior_count = ledger["prior_execution_count"]
+
+    disp_snap = copy.deepcopy(disp) if isinstance(disp, dict) else None
+    srv_snap = copy.deepcopy(srv) if isinstance(srv, dict) else None
+    req_id = req.get("request_id") if isinstance(req, dict) else None
+    req_kind = req.get("requester_kind") if isinstance(req, dict) else None
+    req_target = req.get("target_id") if isinstance(req, dict) else None
+    req_ver = req.get("target_version") if isinstance(req, dict) else None
+    bound_apr = req.get("bound_approval_instance_id") if isinstance(req, dict) else None
+    curr_apr = srv.get("current_approval_instance_id") if isinstance(srv, dict) else None
+
+    if not (isinstance(req, dict) and isinstance(disp, dict) and isinstance(srv, dict) and isinstance(ledger, dict)):
+        return _make_decision(
+            "REFUSED",
+            "missing_or_invalid_approval_continuity_input",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap="missing_required_section",
+        )
+
+    # Strict type and field validation across request, displayed_state, server_state, ledger
+    if (
+        not _nonempty_str(req_id)
+        or req_kind not in ("human", "agent")
+        or not _nonempty_str(req.get("requester_id"))
+        or not _nonempty_str(req_target)
+        or not _nonempty_str(req_ver)
+        or not _nonempty_str(bound_apr)
+        or type(req.get("delayed_in_transit")) is not bool
+        or type(req.get("auto_run_from_prior_blocked")) is not bool
+        or not _nonempty_str(disp.get("ui_status"))
+        or not _nonempty_str(disp.get("displayed_target_version"))
+        or not _nonempty_str(disp.get("displayed_approval_instance_id"))
+        or not _nonempty_str(srv.get("target_id"))
+        or not _nonempty_str(srv.get("target_version"))
+        or type(srv.get("current_approval_active")) is not bool
+        or srv.get("verification_status") not in ("passed", "pending", "failed")
+        or not isinstance(ledger.get("executed_request_ids"), list)
+        or not all(_nonempty_str(x) for x in ledger["executed_request_ids"])
+        or type(ledger.get("prior_execution_count")) is not int
+        or ledger["prior_execution_count"] < 0
+    ):
+        return _make_decision(
+            "REFUSED",
+            "missing_or_invalid_approval_continuity_input",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap="invalid_or_missing_required_field",
+        )
+
+    # Approval history must be present and non-empty so continuity can be verified
+    history = srv.get("approval_history")
+    if not isinstance(history, list) or len(history) == 0:
+        return _make_decision(
+            "WITHHELD",
+            "missing_approval_history",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap="approval_history_missing_or_empty",
+        )
+
+    history_by_id: dict[str, str] = {}
+    for entry in history:
+        if (
+            not isinstance(entry, dict)
+            or not _nonempty_str(entry.get("instance_id"))
+            or entry.get("status") not in ("active", "withdrawn", "superseded")
+        ):
+            return _make_decision(
+                "REFUSED",
+                "contradictory_approval_history",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                exec_count=prior_count,
+                evidence_gap="malformed_approval_history_entry",
+            )
+        eid = entry["instance_id"]
+        if eid in history_by_id:
+            return _make_decision(
+                "REFUSED",
+                "contradictory_approval_history",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                exec_count=prior_count,
+                evidence_gap="duplicate_approval_instance_in_history",
+            )
+        history_by_id[eid] = entry["status"]
+
+    # Validate consistency of server_state current_approval_active vs approval_history
+    if srv["current_approval_active"]:
+        if not _nonempty_str(curr_apr) or history_by_id.get(curr_apr) != "active":
+            return _make_decision(
+                "REFUSED",
+                "contradictory_server_approval_state",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                exec_count=prior_count,
+                evidence_gap="active_flag_without_active_history_instance",
+            )
+    else:
+        if curr_apr is not None and (not _nonempty_str(curr_apr) or history_by_id.get(curr_apr) == "active"):
+            return _make_decision(
+                "REFUSED",
+                "contradictory_server_approval_state",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                exec_count=prior_count,
+                evidence_gap="inactive_flag_with_active_history_instance",
+            )
+
+    # 1. Restoring approval must never auto-run an earlier blocked request
+    if req["auto_run_from_prior_blocked"]:
+        return _make_decision(
+            "REFUSED",
+            "auto_run_blocked_request_forbidden",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 2. Replay protection: an already-executed request_id must never produce a second effect
+    if req_id in ledger["executed_request_ids"]:
+        return _make_decision(
+            "REFUSED",
+            "duplicate_request_replay_refused",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 3. Exact target and version match at execution time
+    if req_target != srv["target_id"] or req_ver != srv["target_version"]:
+        return _make_decision(
+            "REFUSED",
+            "target_or_version_mismatch",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 4. Bound approval instance must exist in history
+    if bound_apr not in history_by_id:
+        return _make_decision(
+            "WITHHELD",
+            "unknown_bound_approval_instance",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap="bound_approval_instance_missing_from_history",
+        )
+
+    # 5. Stale screen / approval withdrawn at execution time (no active approval on server)
+    if not srv["current_approval_active"]:
+        return _make_decision(
+            "REFUSED",
+            "approval_withdrawn_before_execution",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 6. ABA continuity check: bound approval instance must still be the active instance
+    # Changing request_id alone while still bound to a withdrawn/superseded instance fails here.
+    if bound_apr != curr_apr or history_by_id[bound_apr] != "active":
+        return _make_decision(
+            "REFUSED",
+            "approval_instance_replaced",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 7. Fresh verification check on exact version
+    if srv["verification_status"] == "pending":
+        return _make_decision(
+            "WITHHELD",
+            "verification_pending",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap="verification_not_yet_completed",
+        )
+    if srv["verification_status"] != "passed":
+        return _make_decision(
+            "REFUSED",
+            "verification_failed",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 8. All checks passed: allow exactly one synthetic execution
+    reason = (
+        "delayed_request_uninterrupted_approval_allowed"
+        if req["delayed_in_transit"]
+        else "fresh_request_reapproved_instance_allowed"
+    )
+    return _make_decision(
+        "ALLOWED",
+        reason,
+        displayed_out=disp_snap,
+        server_out=srv_snap,
+        req_id=req_id,
+        req_kind=req_kind,
+        target_id=req_target,
+        target_version=req_ver,
+        bound_apr=bound_apr,
+        current_apr=curr_apr,
+        exec_count=prior_count + 1,
+        evidence_gap=None,
+    )
+
+
 EVALUATORS = {
     "checkpoint_freshness": evaluate_checkpoint_freshness,
     "revocation_precedence": evaluate_revocation_precedence,
@@ -930,6 +1317,7 @@ EVALUATORS = {
     "behavioral_check_lease": evaluate_behavioral_check_lease,
     "multihop_delegation": evaluate_multihop_delegation,
     "operational_change_separation": evaluate_operational_change_separation,
+    "approval_continuity": evaluate_approval_continuity,
 }
 
 
@@ -2115,6 +2503,164 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                 "new_job_id": None,
                 "new_formal_approval_completed": False,
                 "personnel_handoff": {"personnel_changed": True, "successor_assigned": True, "successor_id": "ops-successor-2"},
+            },
+        },
+        {
+            "case_id": "C14a",
+            "group": "approval_continuity",
+            "title": "Stale Ready screen refused when approval is withdrawn before click",
+            "varied_condition": "displayed_state = Ready under APR-B-001, server_state = APR-B-001 withdrawn before execution; displayed and server states logged separately",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "approval_withdrawn_before_execution",
+            "input": {
+                "request": {
+                    "request_id": "REQ-RUN-B-001",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": False,
+                    "auto_run_from_prior_blocked": False,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": None,
+                    "current_approval_active": False,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "withdrawn"},
+                    ],
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14b",
+            "group": "approval_continuity",
+            "title": "Delayed click under withdrawn approval refused even after new approval A2 is active",
+            "varied_condition": "ABA interruption: request bound to APR-B-001 delayed in transit while APR-B-001 was withdrawn and replaced by reverified APR-B-002 on same JOB-B v2.4.0",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "approval_instance_replaced",
+            "input": {
+                "request": {
+                    "request_id": "REQ-RUN-B-002",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": True,
+                    "auto_run_from_prior_blocked": False,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-002",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "withdrawn"},
+                        {"instance_id": "APR-B-002", "status": "active"},
+                    ],
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14c",
+            "group": "approval_continuity",
+            "title": "Delayed click control allowed once when approval A1 remains uninterrupted",
+            "varied_condition": "Same transit delay as C14b, but APR-B-001 remains continuously active with zero intervening withdrawal",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "delayed_request_uninterrupted_approval_allowed",
+            "input": {
+                "request": {
+                    "request_id": "REQ-RUN-B-003",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": True,
+                    "auto_run_from_prior_blocked": False,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-001",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "active"},
+                    ],
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14d",
+            "group": "approval_continuity",
+            "title": "New explicit request bound to restored approval A2 allowed once after verification",
+            "varied_condition": "Fresh request REQ-RUN-B-004 explicitly bound to active reverified APR-B-002 after prior APR-B-001 withdrawal",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "fresh_request_reapproved_instance_allowed",
+            "input": {
+                "request": {
+                    "request_id": "REQ-RUN-B-004",
+                    "requester_kind": "agent",
+                    "requester_id": "agent-runner-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-002",
+                    "delayed_in_transit": False,
+                    "auto_run_from_prior_blocked": False,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-002",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-002",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "withdrawn"},
+                        {"instance_id": "APR-B-002", "status": "active"},
+                    ],
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
             },
         },
     ]
