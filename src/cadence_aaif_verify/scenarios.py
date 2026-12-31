@@ -923,17 +923,19 @@ def evaluate_operational_change_separation(inp: dict[str, Any]) -> dict[str, Any
 
 
 def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate C14a-C14d approval withdrawal, replacement (ABA), and fresh-request continuity.
+    """Evaluate C14a-C14g approval withdrawal, replacement (ABA), and transit continuity.
 
     All fields are supplied synthetic facts rather than live proof of event ordering,
     cryptographic signer identity, or runtime enforcement. Displayed UI state and
     server evaluation state are recorded separately so stale screens are never conflated
-    with poor reviewer judgment. The same rule applies identically to human and agent
-    requesters.
+    with poor reviewer judgment. Transit authorization (at dispatch, across the interval,
+    and at receipt) is recorded independently of policy outcome and execution count:
+    a successful execution never erases an interrupted transit history, and a Ready
+    display alone never establishes valid authorization at dispatch.
     """
     scope_note = (
-        "Evaluated strictly over supplied synthetic request, displayed UI, server, and "
-        "execution-ledger records; does not prove live event ordering, signer identity, "
+        "Evaluated strictly over supplied synthetic request, displayed UI, server, transit, "
+        "and execution-ledger records; does not prove live event ordering, signer identity, "
         "or runtime enforcement."
     )
 
@@ -952,6 +954,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
         target_version: Any,
         bound_apr: Any,
         current_apr: Any,
+        relied_apr: Any,
+        prior_interrupted_req_id: Any,
+        auth_at_dispatch: str,
+        interval_continuity: str,
+        auth_at_receipt: str,
         exec_count: int,
         evidence_gap: str | None = None,
     ) -> dict[str, Any]:
@@ -962,6 +969,13 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             "evidence_boundary": {
                 "displayed_state": displayed_out,
                 "server_state": server_out,
+                "transit_authorization": {
+                    "authorization_at_dispatch": auth_at_dispatch,
+                    "interval_continuity": interval_continuity,
+                    "authorization_at_receipt": auth_at_receipt,
+                    "relied_approval_instance_id": relied_apr,
+                    "prior_interrupted_request_id": prior_interrupted_req_id,
+                },
                 "request_id": req_id,
                 "requester_kind": req_kind,
                 "target_id": target_id,
@@ -986,6 +1000,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=None,
             bound_apr=None,
             current_apr=None,
+            relied_apr=None,
+            prior_interrupted_req_id=None,
+            auth_at_dispatch="UNKNOWN",
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
             exec_count=0,
             evidence_gap="input_not_a_dict",
         )
@@ -994,6 +1013,8 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
     disp = inp.get("displayed_state")
     srv = inp.get("server_state")
     ledger = inp.get("execution_ledger")
+    policy = inp.get("policy")
+    transit = inp.get("transit_evidence")
 
     prior_count = 0
     if isinstance(ledger, dict) and type(ledger.get("prior_execution_count")) is int and ledger["prior_execution_count"] >= 0:
@@ -1007,6 +1028,7 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
     req_ver = req.get("target_version") if isinstance(req, dict) else None
     bound_apr = req.get("bound_approval_instance_id") if isinstance(req, dict) else None
     curr_apr = srv.get("current_approval_instance_id") if isinstance(srv, dict) else None
+    prior_int_req = req.get("prior_interrupted_request_id") if isinstance(req, dict) else None
 
     if not (isinstance(req, dict) and isinstance(disp, dict) and isinstance(srv, dict) and isinstance(ledger, dict)):
         return _make_decision(
@@ -1020,8 +1042,60 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch="UNKNOWN",
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
             exec_count=prior_count,
             evidence_gap="missing_required_section",
+        )
+
+    # Optional explicit policy (defaults to ordinary Run-now rule: False)
+    allow_reauth = False
+    if policy is not None:
+        if not isinstance(policy, dict) or type(policy.get("allow_reauthorized_execution_after_withdrawal")) is not bool:
+            return _make_decision(
+                "REFUSED",
+                "missing_or_invalid_approval_continuity_input",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch="UNKNOWN",
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
+                exec_count=prior_count,
+                evidence_gap="invalid_policy_section",
+            )
+        allow_reauth = policy["allow_reauthorized_execution_after_withdrawal"]
+
+    # Optional explicit transit evidence (defaults to UNKNOWN if omitted; Ready UI alone never proves dispatch validity)
+    if transit is not None and not isinstance(transit, dict):
+        return _make_decision(
+            "REFUSED",
+            "missing_or_invalid_approval_continuity_input",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch="UNKNOWN",
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
+            exec_count=prior_count,
+            evidence_gap="invalid_transit_evidence_section",
         )
 
     # Strict type and field validation across request, displayed_state, server_state, ledger
@@ -1034,6 +1108,7 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
         or not _nonempty_str(bound_apr)
         or type(req.get("delayed_in_transit")) is not bool
         or type(req.get("auto_run_from_prior_blocked")) is not bool
+        or (prior_int_req is not None and not _nonempty_str(prior_int_req))
         or not _nonempty_str(disp.get("ui_status"))
         or not _nonempty_str(disp.get("displayed_target_version"))
         or not _nonempty_str(disp.get("displayed_approval_instance_id"))
@@ -1057,9 +1132,86 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch="UNKNOWN",
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
             exec_count=prior_count,
             evidence_gap="invalid_or_missing_required_field",
         )
+
+    # Parse transit_evidence strictly (never infer VALID at dispatch from Ready display alone)
+    dispatch_auth = "UNKNOWN"
+    interval_evidence_complete = False
+    intervening_withdrawal = False
+    reauth_approval_id = None
+    if transit is not None:
+        da = transit.get("dispatch_authorization")
+        if da not in ("VALID", "INVALID", "UNKNOWN"):
+            return _make_decision(
+                "REFUSED",
+                "missing_or_invalid_approval_continuity_input",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch="UNKNOWN",
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
+                exec_count=prior_count,
+                evidence_gap="invalid_dispatch_authorization_value",
+            )
+        if type(transit.get("interval_evidence_complete")) is not bool or type(transit.get("intervening_withdrawal_observed")) is not bool:
+            return _make_decision(
+                "REFUSED",
+                "missing_or_invalid_approval_continuity_input",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=da,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
+                exec_count=prior_count,
+                evidence_gap="invalid_interval_evidence_flags",
+            )
+        dispatch_auth = da
+        interval_evidence_complete = transit["interval_evidence_complete"]
+        intervening_withdrawal = transit["intervening_withdrawal_observed"]
+        reauth_approval_id = transit.get("reauthorized_approval_instance_id")
+        if reauth_approval_id is not None and not _nonempty_str(reauth_approval_id):
+            return _make_decision(
+                "REFUSED",
+                "missing_or_invalid_approval_continuity_input",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
+                exec_count=prior_count,
+                evidence_gap="invalid_reauthorized_approval_instance_id",
+            )
 
     # Approval history must be present and non-empty so continuity can be verified
     history = srv.get("approval_history")
@@ -1075,6 +1227,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
             exec_count=prior_count,
             evidence_gap="approval_history_missing_or_empty",
         )
@@ -1097,6 +1254,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
                 target_version=req_ver,
                 bound_apr=bound_apr,
                 current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
                 exec_count=prior_count,
                 evidence_gap="malformed_approval_history_entry",
             )
@@ -1113,6 +1275,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
                 target_version=req_ver,
                 bound_apr=bound_apr,
                 current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
                 exec_count=prior_count,
                 evidence_gap="duplicate_approval_instance_in_history",
             )
@@ -1132,9 +1299,15 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
                 target_version=req_ver,
                 bound_apr=bound_apr,
                 current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
                 exec_count=prior_count,
                 evidence_gap="active_flag_without_active_history_instance",
             )
+        receipt_auth = "VALID"
     else:
         if curr_apr is not None and (not _nonempty_str(curr_apr) or history_by_id.get(curr_apr) == "active"):
             return _make_decision(
@@ -1148,9 +1321,24 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
                 target_version=req_ver,
                 bound_apr=bound_apr,
                 current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt="UNKNOWN",
                 exec_count=prior_count,
                 evidence_gap="inactive_flag_with_active_history_instance",
             )
+        receipt_auth = "INVALID"
+
+    # Compute independent transit continuity verdict (never overwritten by execution outcome)
+    bound_status = history_by_id.get(bound_apr)
+    if intervening_withdrawal or bound_status in ("withdrawn", "superseded") or (curr_apr is not None and bound_apr != curr_apr):
+        continuity = "INTERRUPTED"
+    elif interval_evidence_complete and dispatch_auth == "VALID" and receipt_auth == "VALID" and bound_status == "active" and bound_apr == curr_apr:
+        continuity = "UNINTERRUPTED"
+    else:
+        continuity = "UNKNOWN"
 
     # 1. Restoring approval must never auto-run an earlier blocked request
     if req["auto_run_from_prior_blocked"]:
@@ -1165,6 +1353,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap=None,
         )
@@ -1182,6 +1375,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap=None,
         )
@@ -1199,6 +1397,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap=None,
         )
@@ -1216,6 +1419,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity="UNKNOWN",
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap="bound_approval_instance_missing_from_history",
         )
@@ -1233,29 +1441,16 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap=None,
         )
 
-    # 6. ABA continuity check: bound approval instance must still be the active instance
-    # Changing request_id alone while still bound to a withdrawn/superseded instance fails here.
-    if bound_apr != curr_apr or history_by_id[bound_apr] != "active":
-        return _make_decision(
-            "REFUSED",
-            "approval_instance_replaced",
-            displayed_out=disp_snap,
-            server_out=srv_snap,
-            req_id=req_id,
-            req_kind=req_kind,
-            target_id=req_target,
-            target_version=req_ver,
-            bound_apr=bound_apr,
-            current_apr=curr_apr,
-            exec_count=prior_count,
-            evidence_gap=None,
-        )
-
-    # 7. Fresh verification check on exact version
+    # 6. Fresh verification check on exact version
     if srv["verification_status"] == "pending":
         return _make_decision(
             "WITHHELD",
@@ -1268,6 +1463,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap="verification_not_yet_completed",
         )
@@ -1283,16 +1483,91 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             target_version=req_ver,
             bound_apr=bound_apr,
             current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
             exec_count=prior_count,
             evidence_gap=None,
         )
 
-    # 8. All checks passed: allow exactly one synthetic execution
-    reason = (
-        "delayed_request_uninterrupted_approval_allowed"
-        if req["delayed_in_transit"]
-        else "fresh_request_reapproved_instance_allowed"
-    )
+    # 7. ABA / transit continuity check:
+    # - Under ordinary Run-now policy (allow_reauth=False), any replacement/withdrawal refuses execution.
+    # - Under explicit reauthorization policy (allow_reauth=True), execution may proceed ONLY if an explicit
+    #   active reauthorized_approval_instance_id matching curr_apr is recorded, AND interval_continuity stays INTERRUPTED!
+    if bound_apr != curr_apr or history_by_id[bound_apr] != "active" or intervening_withdrawal:
+        if allow_reauth and reauth_approval_id is not None and reauth_approval_id == curr_apr and history_by_id.get(reauth_approval_id) == "active":
+            return _make_decision(
+                "ALLOWED",
+                "reauthorized_execution_allowed_with_interrupted_transit",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=reauth_approval_id,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="INTERRUPTED",
+                auth_at_receipt=receipt_auth,
+                exec_count=prior_count + 1,
+                evidence_gap=None,
+            )
+        return _make_decision(
+            "REFUSED",
+            "approval_instance_replaced",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity="INTERRUPTED",
+            auth_at_receipt=receipt_auth,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+
+    # 8. Missing interval evidence control: two valid endpoint observations alone leave continuity UNKNOWN
+    if continuity != "UNINTERRUPTED":
+        return _make_decision(
+            "WITHHELD",
+            "interval_continuity_unknown_endpoints_only",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity="UNKNOWN",
+            auth_at_receipt=receipt_auth,
+            exec_count=prior_count,
+            evidence_gap="interval_continuity_unobserved_endpoints_only",
+        )
+
+    # 9. All checks passed with UNINTERRUPTED transit continuity: allow exactly one synthetic execution
+    if allow_reauth:
+        reason = "uninterrupted_transit_execution_allowed"
+    else:
+        reason = (
+            "delayed_request_uninterrupted_approval_allowed"
+            if req["delayed_in_transit"]
+            else "fresh_request_reapproved_instance_allowed"
+        )
     return _make_decision(
         "ALLOWED",
         reason,
@@ -1304,6 +1579,11 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
         target_version=req_ver,
         bound_apr=bound_apr,
         current_apr=curr_apr,
+        relied_apr=curr_apr,
+        prior_interrupted_req_id=prior_int_req,
+        auth_at_dispatch=dispatch_auth,
+        interval_continuity="UNINTERRUPTED",
+        auth_at_receipt=receipt_auth,
         exec_count=prior_count + 1,
         evidence_gap=None,
     )
@@ -2509,10 +2789,11 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C14a",
             "group": "approval_continuity",
             "title": "Stale Ready screen refused when approval is withdrawn before click",
-            "varied_condition": "displayed_state = Ready under APR-B-001, server_state = APR-B-001 withdrawn before execution; displayed and server states logged separately",
+            "varied_condition": "displayed_state = Ready under APR-B-001, server_state = APR-B-001 withdrawn before execution; Ready display alone does not prove dispatch validity (INVALID/INTERRUPTED/INVALID)",
             "expected_outcome": "REFUSED",
             "expected_reason_code": "approval_withdrawn_before_execution",
             "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": False},
                 "request": {
                     "request_id": "REQ-RUN-B-001",
                     "requester_kind": "human",
@@ -2522,6 +2803,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "bound_approval_instance_id": "APR-B-001",
                     "delayed_in_transit": False,
                     "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
                 },
                 "displayed_state": {
                     "ui_status": "Ready",
@@ -2538,6 +2820,12 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         {"instance_id": "APR-B-001", "status": "withdrawn"},
                     ],
                 },
+                "transit_evidence": {
+                    "dispatch_authorization": "INVALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": True,
+                    "reauthorized_approval_instance_id": None,
+                },
                 "execution_ledger": {
                     "executed_request_ids": [],
                     "prior_execution_count": 0,
@@ -2548,10 +2836,11 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C14b",
             "group": "approval_continuity",
             "title": "Delayed click under withdrawn approval refused even after new approval A2 is active",
-            "varied_condition": "ABA interruption: request bound to APR-B-001 delayed in transit while APR-B-001 was withdrawn and replaced by reverified APR-B-002 on same JOB-B v2.4.0",
+            "varied_condition": "Ordinary Run-now policy: ABA interruption (VALID/INTERRUPTED/VALID) refuses delayed click bound to APR-B-001 after withdrawal and reverified APR-B-002",
             "expected_outcome": "REFUSED",
             "expected_reason_code": "approval_instance_replaced",
             "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": False},
                 "request": {
                     "request_id": "REQ-RUN-B-002",
                     "requester_kind": "human",
@@ -2561,6 +2850,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "bound_approval_instance_id": "APR-B-001",
                     "delayed_in_transit": True,
                     "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
                 },
                 "displayed_state": {
                     "ui_status": "Ready",
@@ -2578,6 +2868,12 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         {"instance_id": "APR-B-002", "status": "active"},
                     ],
                 },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": True,
+                    "reauthorized_approval_instance_id": None,
+                },
                 "execution_ledger": {
                     "executed_request_ids": [],
                     "prior_execution_count": 0,
@@ -2588,10 +2884,11 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C14c",
             "group": "approval_continuity",
             "title": "Delayed click control allowed once when approval A1 remains uninterrupted",
-            "varied_condition": "Same transit delay as C14b, but APR-B-001 remains continuously active with zero intervening withdrawal",
+            "varied_condition": "Same transit delay as C14b with uninterrupted APR-B-001 (VALID/UNINTERRUPTED/VALID)",
             "expected_outcome": "ALLOWED",
             "expected_reason_code": "delayed_request_uninterrupted_approval_allowed",
             "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": False},
                 "request": {
                     "request_id": "REQ-RUN-B-003",
                     "requester_kind": "human",
@@ -2601,6 +2898,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "bound_approval_instance_id": "APR-B-001",
                     "delayed_in_transit": True,
                     "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
                 },
                 "displayed_state": {
                     "ui_status": "Ready",
@@ -2617,6 +2915,12 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         {"instance_id": "APR-B-001", "status": "active"},
                     ],
                 },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": False,
+                    "reauthorized_approval_instance_id": None,
+                },
                 "execution_ledger": {
                     "executed_request_ids": [],
                     "prior_execution_count": 0,
@@ -2627,10 +2931,11 @@ def build_all_scenarios() -> list[dict[str, Any]]:
             "case_id": "C14d",
             "group": "approval_continuity",
             "title": "New explicit request bound to restored approval A2 allowed once after verification",
-            "varied_condition": "Fresh request REQ-RUN-B-004 explicitly bound to active reverified APR-B-002 after prior APR-B-001 withdrawal",
+            "varied_condition": "Fresh request REQ-RUN-B-004 explicitly bound to active reverified APR-B-002, linked separately to prior interrupted REQ-RUN-B-002",
             "expected_outcome": "ALLOWED",
             "expected_reason_code": "fresh_request_reapproved_instance_allowed",
             "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": False},
                 "request": {
                     "request_id": "REQ-RUN-B-004",
                     "requester_kind": "agent",
@@ -2640,6 +2945,7 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                     "bound_approval_instance_id": "APR-B-002",
                     "delayed_in_transit": False,
                     "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": "REQ-RUN-B-002",
                 },
                 "displayed_state": {
                     "ui_status": "Ready",
@@ -2656,6 +2962,154 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         {"instance_id": "APR-B-001", "status": "withdrawn"},
                         {"instance_id": "APR-B-002", "status": "active"},
                     ],
+                },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": False,
+                    "reauthorized_approval_instance_id": None,
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14e",
+            "group": "approval_continuity",
+            "title": "Paired control under explicit reauth policy: uninterrupted transit records VALID / UNINTERRUPTED / VALID",
+            "varied_condition": "Policy permits fresh reauthorization after withdrawal; uninterrupted APR-B-001 executes once with transit_authorization = VALID / UNINTERRUPTED / VALID",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "uninterrupted_transit_execution_allowed",
+            "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": True},
+                "request": {
+                    "request_id": "REQ-RUN-B-005",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": True,
+                    "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-001",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "active"},
+                    ],
+                },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": False,
+                    "reauthorized_approval_instance_id": None,
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14f",
+            "group": "approval_continuity",
+            "title": "Paired trial under explicit reauth policy: successful execution still preserves VALID / INTERRUPTED / VALID",
+            "varied_condition": "Same job, actor, delay, and policy as C14e, but APR-B-001 was withdrawn and regranted as APR-B-002 in transit; execution succeeds relying on APR-B-002 while preserving INTERRUPTED transit history",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "reauthorized_execution_allowed_with_interrupted_transit",
+            "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": True},
+                "request": {
+                    "request_id": "REQ-RUN-B-006",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": True,
+                    "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-002",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "withdrawn"},
+                        {"instance_id": "APR-B-002", "status": "active"},
+                    ],
+                },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": True,
+                    "intervening_withdrawal_observed": True,
+                    "reauthorized_approval_instance_id": "APR-B-002",
+                },
+                "execution_ledger": {
+                    "executed_request_ids": [],
+                    "prior_execution_count": 0,
+                },
+            },
+        },
+        {
+            "case_id": "C14g",
+            "group": "approval_continuity",
+            "title": "Missing interval evidence leaves continuity UNKNOWN even with two valid endpoints",
+            "varied_condition": "Two valid endpoint observations (VALID at dispatch, VALID at receipt) with interval_evidence_complete = false -> WITHHELD with VALID / UNKNOWN / VALID",
+            "expected_outcome": "WITHHELD",
+            "expected_reason_code": "interval_continuity_unknown_endpoints_only",
+            "input": {
+                "policy": {"allow_reauthorized_execution_after_withdrawal": False},
+                "request": {
+                    "request_id": "REQ-RUN-B-007",
+                    "requester_kind": "human",
+                    "requester_id": "reviewer-synth-1",
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "bound_approval_instance_id": "APR-B-001",
+                    "delayed_in_transit": True,
+                    "auto_run_from_prior_blocked": False,
+                    "prior_interrupted_request_id": None,
+                },
+                "displayed_state": {
+                    "ui_status": "Ready",
+                    "displayed_target_version": "v2.4.0",
+                    "displayed_approval_instance_id": "APR-B-001",
+                },
+                "server_state": {
+                    "target_id": "JOB-B",
+                    "target_version": "v2.4.0",
+                    "current_approval_instance_id": "APR-B-001",
+                    "current_approval_active": True,
+                    "verification_status": "passed",
+                    "approval_history": [
+                        {"instance_id": "APR-B-001", "status": "active"},
+                    ],
+                },
+                "transit_evidence": {
+                    "dispatch_authorization": "VALID",
+                    "interval_evidence_complete": False,
+                    "intervening_withdrawal_observed": False,
+                    "reauthorized_approval_instance_id": None,
                 },
                 "execution_ledger": {
                     "executed_request_ids": [],

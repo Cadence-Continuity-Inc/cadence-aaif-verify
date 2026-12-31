@@ -19,7 +19,7 @@ def _spec_by_id(case_id: str) -> dict:
 
 class TestC14ApprovalContinuity(unittest.TestCase):
     def test_c14_fixtures_verify_and_catch_tamper(self):
-        for cid in ("C14a", "C14b", "C14c", "C14d"):
+        for cid in ("C14a", "C14b", "C14c", "C14d", "C14e", "C14f", "C14g"):
             spec = _spec_by_id(cid)
             receipt = run_scenario(spec)
             self.assertTrue(receipt["passed"], f"{cid} did not pass")
@@ -140,6 +140,49 @@ class TestC14ApprovalContinuity(unittest.TestCase):
         dec = evaluate_approval_continuity(inp)
         self.assertEqual(dec["outcome"], "REFUSED")
         self.assertEqual(dec["reason_code"], "missing_or_invalid_approval_continuity_input")
+
+    def test_c14e_and_c14f_identical_allowed_outcomes_preserve_distinct_continuity(self):
+        dec_e = evaluate_approval_continuity(_spec_by_id("C14e")["input"])
+        dec_f = evaluate_approval_continuity(_spec_by_id("C14f")["input"])
+        self.assertEqual(dec_e["outcome"], "ALLOWED")
+        self.assertEqual(dec_f["outcome"], "ALLOWED")
+        self.assertEqual(dec_e["evidence_boundary"]["synthetic_execution_count"], 1)
+        self.assertEqual(dec_f["evidence_boundary"]["synthetic_execution_count"], 1)
+        ta_e = dec_e["evidence_boundary"]["transit_authorization"]
+        ta_f = dec_f["evidence_boundary"]["transit_authorization"]
+        self.assertEqual((ta_e["authorization_at_dispatch"], ta_e["interval_continuity"], ta_e["authorization_at_receipt"]), ("VALID", "UNINTERRUPTED", "VALID"))
+        self.assertEqual((ta_f["authorization_at_dispatch"], ta_f["interval_continuity"], ta_f["authorization_at_receipt"]), ("VALID", "INTERRUPTED", "VALID"))
+        self.assertEqual(ta_e["relied_approval_instance_id"], "APR-B-001")
+        self.assertEqual(ta_f["relied_approval_instance_id"], "APR-B-002")
+
+    def test_ready_display_alone_cannot_prove_dispatch_authorization(self):
+        inp = _spec_by_id("C14c")["input"]
+        inp["transit_evidence"] = None  # Ready display present, no dispatch evidence
+        dec = evaluate_approval_continuity(inp)
+        self.assertEqual(dec["outcome"], "WITHHELD")
+        self.assertEqual(dec["reason_code"], "interval_continuity_unknown_endpoints_only")
+        ta = dec["evidence_boundary"]["transit_authorization"]
+        self.assertEqual(ta["authorization_at_dispatch"], "UNKNOWN")
+        self.assertEqual(ta["interval_continuity"], "UNKNOWN")
+        self.assertEqual(ta["authorization_at_receipt"], "VALID")
+
+    def test_c14g_two_valid_endpoints_without_interval_evidence_stay_unknown(self):
+        dec = evaluate_approval_continuity(_spec_by_id("C14g")["input"])
+        self.assertEqual(dec["outcome"], "WITHHELD")
+        self.assertEqual(dec["reason_code"], "interval_continuity_unknown_endpoints_only")
+        ta = dec["evidence_boundary"]["transit_authorization"]
+        self.assertEqual((ta["authorization_at_dispatch"], ta["interval_continuity"], ta["authorization_at_receipt"]), ("VALID", "UNKNOWN", "VALID"))
+        self.assertEqual(dec["evidence_boundary"]["evidence_gap"], "interval_continuity_unobserved_endpoints_only")
+        self.assertEqual(dec["evidence_boundary"]["synthetic_execution_count"], 0)
+
+    def test_reauth_policy_without_matching_new_approval_refuses(self):
+        inp = _spec_by_id("C14f")["input"]
+        inp["transit_evidence"]["reauthorized_approval_instance_id"] = None
+        dec = evaluate_approval_continuity(inp)
+        self.assertEqual(dec["outcome"], "REFUSED")
+        self.assertEqual(dec["reason_code"], "approval_instance_replaced")
+        self.assertEqual(dec["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
+        self.assertEqual(dec["evidence_boundary"]["synthetic_execution_count"], 0)
 
 
 if __name__ == "__main__":
