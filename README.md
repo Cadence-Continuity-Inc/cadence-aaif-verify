@@ -88,7 +88,7 @@ Informed by operational IT governance insights shared by **Yasuhiro Azuma**, `C1
 
 ### Approval withdrawal, replacement (ABA), and transit continuity (`C14a` through `C14g`)
 
-`C14a` through `C14g` keep the target, version, scope, and operator fixed (`JOB-B v2.4.0`) and enforce the same server-side continuity rules identically for human and agent requesters. All fields are supplied synthetic facts rather than live proof of event ordering, signer identity, or runtime enforcement:
+Informed by approval-withdrawal and stale-screen scenarios discussed with **Deepshekhar Das**, `C14a` through `C14g` keep the target, version, scope, and operator fixed (`JOB-B v2.4.0`) and enforce the same server-side continuity rules identically for human and agent requesters. All fields are supplied synthetic facts rather than live proof of event ordering, signer identity, or runtime enforcement:
 
 - **Displayed state, server state, and transit history separated (`C14a` through `C14g`):** Every decision records `displayed_state`, `server_state`, and `transit_authorization` (`authorization_at_dispatch`, `interval_continuity` in `UNINTERRUPTED`/`INTERRUPTED`/`UNKNOWN`, `authorization_at_receipt`, `relied_approval_instance_id`, and `prior_interrupted_request_id`) independently of `outcome` and `synthetic_execution_count`. A `Ready` UI display alone never establishes `VALID` at dispatch.
 - **Ordinary Run-now rule (`C14a` / `C14b` / `C14c` / `C14d`):** Stale screens (`C14a`) and ABA-interrupted delayed clicks (`C14b`) are refused with zero executions; uninterrupted delayed controls (`C14c`) and fresh explicit requests bound to reverified `APR-B-002` (`C14d`, linked to `prior_interrupted_request_id`) execute once.
