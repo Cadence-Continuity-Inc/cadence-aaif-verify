@@ -160,7 +160,8 @@ class TestC14ApprovalContinuity(unittest.TestCase):
         inp["transit_evidence"] = None  # Ready display present, no dispatch evidence
         dec = evaluate_approval_continuity(inp)
         self.assertEqual(dec["outcome"], "WITHHELD")
-        self.assertEqual(dec["reason_code"], "interval_continuity_unknown_endpoints_only")
+        self.assertEqual(dec["reason_code"], "dispatch_authorization_unknown")
+        self.assertEqual(dec["evidence_boundary"]["evidence_gap"], "dispatch_authorization_unobserved")
         ta = dec["evidence_boundary"]["transit_authorization"]
         self.assertEqual(ta["authorization_at_dispatch"], "UNKNOWN")
         self.assertEqual(ta["interval_continuity"], "UNKNOWN")
@@ -183,6 +184,89 @@ class TestC14ApprovalContinuity(unittest.TestCase):
         self.assertEqual(dec["reason_code"], "approval_instance_replaced")
         self.assertEqual(dec["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
         self.assertEqual(dec["evidence_boundary"]["synthetic_execution_count"], 0)
+
+    def test_m0756_counterexample1_same_id_reauth_with_withdrawal_refused(self):
+        inp = _spec_by_id("C14e")["input"]
+        inp["transit_evidence"]["intervening_withdrawal_observed"] = True
+        inp["transit_evidence"]["reauthorized_approval_instance_id"] = "APR-B-001"
+        dec = evaluate_approval_continuity(inp)
+        self.assertEqual(dec["outcome"], "REFUSED")
+        self.assertEqual(dec["reason_code"], "contradictory_reauthorization_evidence")
+        self.assertEqual(dec["evidence_boundary"]["synthetic_execution_count"], 0)
+        self.assertEqual(dec["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
+
+    def test_m0756_counterexample2_c14f_invalid_and_unknown_dispatch_blocked(self):
+        inp_inv = _spec_by_id("C14f")["input"]
+        inp_inv["transit_evidence"]["dispatch_authorization"] = "INVALID"
+        dec_inv = evaluate_approval_continuity(inp_inv)
+        self.assertEqual(dec_inv["outcome"], "REFUSED")
+        self.assertEqual(dec_inv["reason_code"], "dispatch_authorization_invalid")
+        self.assertIsNone(dec_inv["evidence_boundary"]["evidence_gap"])
+        self.assertEqual(dec_inv["evidence_boundary"]["synthetic_execution_count"], 0)
+        self.assertEqual(dec_inv["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
+
+        inp_unk = _spec_by_id("C14f")["input"]
+        inp_unk["transit_evidence"]["dispatch_authorization"] = "UNKNOWN"
+        dec_unk = evaluate_approval_continuity(inp_unk)
+        self.assertEqual(dec_unk["outcome"], "WITHHELD")
+        self.assertEqual(dec_unk["reason_code"], "dispatch_authorization_unknown")
+        self.assertEqual(dec_unk["evidence_boundary"]["evidence_gap"], "dispatch_authorization_unobserved")
+        self.assertEqual(dec_unk["evidence_boundary"]["synthetic_execution_count"], 0)
+        self.assertEqual(dec_unk["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
+
+    def test_m0756_counterexample3_changed_id_both_active_without_withdrawal_never_invents_lapse(self):
+        # C14g: second active APR-B-002 as current while APR-B-001 remains active, no withdrawal, incomplete interval
+        inp_g = _spec_by_id("C14g")["input"]
+        inp_g["server_state"]["current_approval_instance_id"] = "APR-B-002"
+        inp_g["server_state"]["approval_history"] = [
+            {"instance_id": "APR-B-001", "status": "active"},
+            {"instance_id": "APR-B-002", "status": "active"},
+        ]
+        dec_g = evaluate_approval_continuity(inp_g)
+        self.assertEqual(dec_g["outcome"], "WITHHELD")
+        self.assertEqual(dec_g["reason_code"], "current_approval_changed_without_interval_evidence")
+        self.assertEqual(dec_g["evidence_boundary"]["transit_authorization"]["interval_continuity"], "UNKNOWN")
+        self.assertEqual(dec_g["evidence_boundary"]["synthetic_execution_count"], 0)
+
+        # C14f: both IDs active, interval_evidence_complete=False, intervening_withdrawal_observed=False -> must NOT execute
+        inp_f = _spec_by_id("C14f")["input"]
+        inp_f["server_state"]["approval_history"] = [
+            {"instance_id": "APR-B-001", "status": "active"},
+            {"instance_id": "APR-B-002", "status": "active"},
+        ]
+        inp_f["transit_evidence"]["interval_evidence_complete"] = False
+        inp_f["transit_evidence"]["intervening_withdrawal_observed"] = False
+        dec_f = evaluate_approval_continuity(inp_f)
+        self.assertEqual(dec_f["outcome"], "WITHHELD")
+        self.assertEqual(dec_f["reason_code"], "current_approval_changed_without_interval_evidence")
+        self.assertEqual(dec_f["evidence_boundary"]["transit_authorization"]["interval_continuity"], "UNKNOWN")
+        self.assertEqual(dec_f["evidence_boundary"]["synthetic_execution_count"], 0)
+
+        # Preserve actually observed withdrawal even with incomplete interval coverage
+        inp_obs = _spec_by_id("C14g")["input"]
+        inp_obs["transit_evidence"]["intervening_withdrawal_observed"] = True
+        dec_obs = evaluate_approval_continuity(inp_obs)
+        self.assertEqual(dec_obs["outcome"], "REFUSED")
+        self.assertEqual(dec_obs["evidence_boundary"]["transit_authorization"]["interval_continuity"], "INTERRUPTED")
+        self.assertEqual(dec_obs["evidence_boundary"]["synthetic_execution_count"], 0)
+
+    def test_m0756_counterexample4_self_link_and_c14c_invalid_dispatch_semantics(self):
+        # C14d self-link rejected
+        inp_d = _spec_by_id("C14d")["input"]
+        inp_d["request"]["prior_interrupted_request_id"] = inp_d["request"]["request_id"]
+        dec_d = evaluate_approval_continuity(inp_d)
+        self.assertEqual(dec_d["outcome"], "REFUSED")
+        self.assertEqual(dec_d["reason_code"], "self_referential_prior_interrupted_request")
+        self.assertEqual(dec_d["evidence_boundary"]["synthetic_execution_count"], 0)
+
+        # C14c with INVALID dispatch and complete interval must not report endpoints-only gap
+        inp_c = _spec_by_id("C14c")["input"]
+        inp_c["transit_evidence"]["dispatch_authorization"] = "INVALID"
+        dec_c = evaluate_approval_continuity(inp_c)
+        self.assertEqual(dec_c["outcome"], "REFUSED")
+        self.assertEqual(dec_c["reason_code"], "dispatch_authorization_invalid")
+        self.assertIsNone(dec_c["evidence_boundary"]["evidence_gap"])
+        self.assertEqual(dec_c["evidence_boundary"]["synthetic_execution_count"], 0)
 
 
 if __name__ == "__main__":

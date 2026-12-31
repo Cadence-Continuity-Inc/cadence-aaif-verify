@@ -1141,6 +1141,28 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             evidence_gap="invalid_or_missing_required_field",
         )
 
+    # Reject self-referential prior_interrupted_request_id links
+    if prior_int_req is not None and prior_int_req == req_id:
+        return _make_decision(
+            "REFUSED",
+            "self_referential_prior_interrupted_request",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch="UNKNOWN",
+            interval_continuity="UNKNOWN",
+            auth_at_receipt="UNKNOWN",
+            exec_count=prior_count,
+            evidence_gap="prior_interrupted_request_id_equals_request_id",
+        )
+
     # Parse transit_evidence strictly (never infer VALID at dispatch from Ready display alone)
     dispatch_auth = "UNKNOWN"
     interval_evidence_complete = False
@@ -1331,11 +1353,20 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             )
         receipt_auth = "INVALID"
 
-    # Compute independent transit continuity verdict (never overwritten by execution outcome)
+    # Compute independent transit continuity verdict (never overwritten by execution outcome).
+    # Distinguish proven loss of authority (observed withdrawal or withdrawn/superseded bound instance)
+    # from a changed current_approval_instance_id without observed withdrawal (which stays UNKNOWN).
     bound_status = history_by_id.get(bound_apr)
-    if intervening_withdrawal or bound_status in ("withdrawn", "superseded") or (curr_apr is not None and bound_apr != curr_apr):
+    proven_interruption = intervening_withdrawal or bound_status in ("withdrawn", "superseded")
+    if proven_interruption:
         continuity = "INTERRUPTED"
-    elif interval_evidence_complete and dispatch_auth == "VALID" and receipt_auth == "VALID" and bound_status == "active" and bound_apr == curr_apr:
+    elif (
+        interval_evidence_complete
+        and dispatch_auth == "VALID"
+        and receipt_auth == "VALID"
+        and bound_status == "active"
+        and bound_apr == curr_apr
+    ):
         continuity = "UNINTERRUPTED"
     else:
         continuity = "UNKNOWN"
@@ -1492,12 +1523,88 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             evidence_gap=None,
         )
 
-    # 7. ABA / transit continuity check:
-    # - Under ordinary Run-now policy (allow_reauth=False), any replacement/withdrawal refuses execution.
-    # - Under explicit reauthorization policy (allow_reauth=True), execution may proceed ONLY if an explicit
-    #   active reauthorized_approval_instance_id matching curr_apr is recorded, AND interval_continuity stays INTERRUPTED!
-    if bound_apr != curr_apr or history_by_id[bound_apr] != "active" or intervening_withdrawal:
-        if allow_reauth and reauth_approval_id is not None and reauth_approval_id == curr_apr and history_by_id.get(reauth_approval_id) == "active":
+    # 7. Dispatch authorization check: keep INVALID and UNKNOWN distinct from endpoints-only interval gaps.
+    # A later grant or reauthorization policy must never convert an invalid or undocumented dispatch into execution.
+    if dispatch_auth == "INVALID":
+        return _make_decision(
+            "REFUSED",
+            "dispatch_authorization_invalid",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
+            exec_count=prior_count,
+            evidence_gap=None,
+        )
+    if dispatch_auth == "UNKNOWN":
+        return _make_decision(
+            "WITHHELD",
+            "dispatch_authorization_unknown",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity=continuity,
+            auth_at_receipt=receipt_auth,
+            exec_count=prior_count,
+            evidence_gap="dispatch_authorization_unobserved",
+        )
+
+    # 8. ABA / transit continuity check:
+    # - Proven interruption (observed withdrawal or bound instance withdrawn/superseded):
+    #   * Contradictory evidence (e.g. intervening_withdrawal=True while bound instance is still active and same as current,
+    #     or reauth_approval_id equals the original bound instance) is REFUSED without execution.
+    #   * Under explicit reauthorization policy (allow_reauth=True), execution may proceed ONLY with a DISTINCT
+    #     active replacement (reauth_approval_id != bound_apr, == curr_apr, status == active), AND interval_continuity stays INTERRUPTED.
+    # - Changed current_approval_instance_id while bound instance remains active and no withdrawal observed:
+    #   * Do NOT invent INTERRUPTED and do NOT execute; WITHHELD if interval evidence incomplete, REFUSED if contradictory.
+    if proven_interruption:
+        if (
+            (intervening_withdrawal and bound_apr == curr_apr and history_by_id[bound_apr] == "active")
+            or (reauth_approval_id is not None and reauth_approval_id == bound_apr)
+        ):
+            return _make_decision(
+                "REFUSED",
+                "contradictory_reauthorization_evidence",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="INTERRUPTED",
+                auth_at_receipt=receipt_auth,
+                exec_count=prior_count,
+                evidence_gap="contradictory_withdrawal_or_non_distinct_reauthorization",
+            )
+        if (
+            allow_reauth
+            and reauth_approval_id is not None
+            and reauth_approval_id != bound_apr
+            and reauth_approval_id == curr_apr
+            and history_by_id.get(reauth_approval_id) == "active"
+        ):
             return _make_decision(
                 "ALLOWED",
                 "reauthorized_execution_allowed_with_interrupted_transit",
@@ -1537,7 +1644,48 @@ def evaluate_approval_continuity(inp: dict[str, Any]) -> dict[str, Any]:
             evidence_gap=None,
         )
 
-    # 8. Missing interval evidence control: two valid endpoint observations alone leave continuity UNKNOWN
+    if bound_apr != curr_apr:
+        if not interval_evidence_complete:
+            return _make_decision(
+                "WITHHELD",
+                "current_approval_changed_without_interval_evidence",
+                displayed_out=disp_snap,
+                server_out=srv_snap,
+                req_id=req_id,
+                req_kind=req_kind,
+                target_id=req_target,
+                target_version=req_ver,
+                bound_apr=bound_apr,
+                current_apr=curr_apr,
+                relied_apr=None,
+                prior_interrupted_req_id=prior_int_req,
+                auth_at_dispatch=dispatch_auth,
+                interval_continuity="UNKNOWN",
+                auth_at_receipt=receipt_auth,
+                exec_count=prior_count,
+                evidence_gap="changed_current_approval_id_without_observed_withdrawal",
+            )
+        return _make_decision(
+            "REFUSED",
+            "inconsistent_multiple_active_approvals_without_withdrawal",
+            displayed_out=disp_snap,
+            server_out=srv_snap,
+            req_id=req_id,
+            req_kind=req_kind,
+            target_id=req_target,
+            target_version=req_ver,
+            bound_apr=bound_apr,
+            current_apr=curr_apr,
+            relied_apr=None,
+            prior_interrupted_req_id=prior_int_req,
+            auth_at_dispatch=dispatch_auth,
+            interval_continuity="UNKNOWN",
+            auth_at_receipt=receipt_auth,
+            exec_count=prior_count,
+            evidence_gap="multiple_active_approvals_without_observed_withdrawal",
+        )
+
+    # 9. Missing interval evidence control: two valid endpoint observations alone leave continuity UNKNOWN
     if continuity != "UNINTERRUPTED":
         return _make_decision(
             "WITHHELD",
