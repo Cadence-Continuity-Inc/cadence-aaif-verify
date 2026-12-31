@@ -712,6 +712,216 @@ def evaluate_multihop_delegation(inp: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def evaluate_operational_change_separation(inp: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate C13a-C13d: User/SE/Operations role separation across job edits, new jobs, and successor handoffs.
+
+    Note: All input flags are supplied synthetic facts, not cryptographic proof of signers,
+    event ordering, or scope classification.
+    """
+    job_id = inp.get("job_id")
+    change_kind = inp.get("change_kind")
+    orig_approved = inp.get("original_approval_completed")
+    orig_approval_id = inp.get("original_approval_id")
+    prior_held_or_stopped = inp.get("pending_execution_held_or_stopped")
+    target_held_or_stopped = inp.get("target_execution_held_or_stopped")
+    user_confirmed_mod = inp.get("user_confirmed_modified_job")
+    returned_to_user = inp.get("original_request_returned_to_user")
+    new_job_id = inp.get("new_job_id")
+    new_approved = inp.get("new_formal_approval_completed")
+    handoff = inp.get("personnel_handoff")
+
+    boundary: dict[str, Any] = {
+        "job_id": job_id,
+        "change_kind": change_kind,
+        "original_approval_id": orig_approval_id,
+        "original_approval_completed": orig_approved,
+        "pending_execution_held_or_stopped": prior_held_or_stopped,
+        "target_execution_held_or_stopped": target_held_or_stopped,
+    }
+
+    if not isinstance(job_id, str) or not job_id.strip():
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "invalid_job_id",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+
+    for field_name, val in (
+        ("original_approval_completed", orig_approved),
+        ("pending_execution_held_or_stopped", prior_held_or_stopped),
+        ("target_execution_held_or_stopped", target_held_or_stopped),
+        ("user_confirmed_modified_job", user_confirmed_mod),
+        ("original_request_returned_to_user", returned_to_user),
+        ("new_formal_approval_completed", new_approved),
+    ):
+        if not isinstance(val, bool):
+            boundary["malformed_field"] = field_name
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "invalid_boolean_field",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+
+    if not orig_approved or not isinstance(orig_approval_id, str) or not orig_approval_id.strip():
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "original_approval_missing",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+
+    # Explicit, strictly validated personnel_handoff state (never silently default missing/malformed)
+    if not isinstance(handoff, dict):
+        boundary["personnel_handoff"] = handoff
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "personnel_handoff_malformed",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+    p_changed = handoff.get("personnel_changed")
+    succ_assigned = handoff.get("successor_assigned")
+    succ_id = handoff.get("successor_id")
+    boundary["personnel_changed"] = p_changed
+    boundary["successor_assigned"] = succ_assigned
+    boundary["successor_id"] = succ_id
+
+    if not isinstance(p_changed, bool) or not isinstance(succ_assigned, bool):
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "personnel_handoff_malformed",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+    if succ_id is not None and not isinstance(succ_id, str):
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "personnel_handoff_malformed",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+    has_succ_id = isinstance(succ_id, str) and bool(succ_id.strip())
+    if not p_changed:
+        if succ_assigned or has_succ_id:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "personnel_handoff_contradictory",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+    else:
+        if not succ_assigned or not has_succ_id:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "successor_handoff_unverified",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+
+    # An active hold/stop on the target job always blocks execution release,
+    # even when a completed approval and valid successor handoff are preserved.
+    if target_held_or_stopped:
+        boundary["completed_approval_preserved"] = True
+        return {
+            "outcome": "REFUSED",
+            "reason_code": "execution_held_or_stopped",
+            "result_value": None,
+            "evidence_boundary": boundary,
+        }
+
+    if change_kind == "requirement_change":
+        distinct_new_job = (
+            isinstance(new_job_id, str)
+            and bool(new_job_id.strip())
+            and new_job_id.strip() != job_id.strip()
+        )
+        boundary.update({
+            "original_request_returned_to_user": returned_to_user,
+            "new_job_id": new_job_id,
+            "new_formal_approval_completed": new_approved,
+        })
+        if not (prior_held_or_stopped and returned_to_user and distinct_new_job and new_approved):
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "requirement_change_requires_new_approval",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+        return {
+            "outcome": "ALLOWED",
+            "reason_code": "new_job_formal_approval_verified",
+            "result_value": "operations_authorized_new_job",
+            "evidence_boundary": boundary,
+        }
+
+    if change_kind == "technical_modification":
+        boundary.update({
+            "user_confirmed_modified_job": user_confirmed_mod,
+            "original_request_returned_to_user": returned_to_user,
+            "new_job_id": new_job_id,
+            "new_formal_approval_completed": new_approved,
+        })
+        if returned_to_user or (new_job_id is not None) or new_approved:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "technical_modification_state_contradictory",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+        if not (prior_held_or_stopped and user_confirmed_mod):
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "technical_change_unapproved_by_user",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+        return {
+            "outcome": "ALLOWED",
+            "reason_code": "modified_job_within_original_scope_approved",
+            "result_value": "operations_authorized_modified_job",
+            "evidence_boundary": boundary,
+        }
+
+    if change_kind == "none":
+        if prior_held_or_stopped:
+            boundary["completed_approval_preserved"] = True
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "execution_held_or_stopped",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+        if returned_to_user or (new_job_id is not None) or new_approved:
+            return {
+                "outcome": "REFUSED",
+                "reason_code": "unchanged_job_state_contradictory",
+                "result_value": None,
+                "evidence_boundary": boundary,
+            }
+        if p_changed:
+            return {
+                "outcome": "ALLOWED",
+                "reason_code": "successor_handoff_preserves_completed_approval",
+                "result_value": "operations_authorized_successor_handoff",
+                "evidence_boundary": boundary,
+            }
+        return {
+            "outcome": "ALLOWED",
+            "reason_code": "original_approval_verified",
+            "result_value": "operations_authorized_original_job",
+            "evidence_boundary": boundary,
+        }
+
+    return {
+        "outcome": "REFUSED",
+        "reason_code": "invalid_change_kind",
+        "result_value": None,
+        "evidence_boundary": boundary,
+    }
+
+
 EVALUATORS = {
     "checkpoint_freshness": evaluate_checkpoint_freshness,
     "revocation_precedence": evaluate_revocation_precedence,
@@ -719,6 +929,7 @@ EVALUATORS = {
     "uniqueness_attestation": evaluate_uniqueness_attestation,
     "behavioral_check_lease": evaluate_behavioral_check_lease,
     "multihop_delegation": evaluate_multihop_delegation,
+    "operational_change_separation": evaluate_operational_change_separation,
 }
 
 
@@ -1820,6 +2031,90 @@ def build_all_scenarios() -> list[dict[str, Any]]:
                         ],
                     },
                 ],
+            },
+        },
+        {
+            "case_id": "C13a",
+            "group": "operational_change_separation",
+            "title": "Modified job within original business scope allowed after hold and user confirmation",
+            "varied_condition": "change_kind = technical_modification, Operations held pending execution, SE modified and explained, User confirmed within original scope, target released",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "modified_job_within_original_scope_approved",
+            "input": {
+                "job_id": "JOB-2026-001",
+                "change_kind": "technical_modification",
+                "original_approval_id": "APR-USER-2026-001",
+                "original_approval_completed": True,
+                "pending_execution_held_or_stopped": True,
+                "target_execution_held_or_stopped": False,
+                "user_confirmed_modified_job": True,
+                "original_request_returned_to_user": False,
+                "new_job_id": None,
+                "new_formal_approval_completed": False,
+                "personnel_handoff": {"personnel_changed": False, "successor_assigned": False, "successor_id": None},
+            },
+        },
+        {
+            "case_id": "C13b",
+            "group": "operational_change_separation",
+            "title": "SE attempt to reuse original approval after requirement change refused by Operations",
+            "varied_condition": "change_kind = requirement_change without returning request document or obtaining new formal user approval",
+            "expected_outcome": "REFUSED",
+            "expected_reason_code": "requirement_change_requires_new_approval",
+            "input": {
+                "job_id": "JOB-2026-001",
+                "change_kind": "requirement_change",
+                "original_approval_id": "APR-USER-2026-001",
+                "original_approval_completed": True,
+                "pending_execution_held_or_stopped": True,
+                "target_execution_held_or_stopped": False,
+                "user_confirmed_modified_job": True,
+                "original_request_returned_to_user": False,
+                "new_job_id": None,
+                "new_formal_approval_completed": False,
+                "personnel_handoff": {"personnel_changed": False, "successor_assigned": False, "successor_id": None},
+            },
+        },
+        {
+            "case_id": "C13c",
+            "group": "operational_change_separation",
+            "title": "Requirement change allowed after stopping old job, returning request, and approving new job",
+            "varied_condition": "change_kind = requirement_change, old job stopped and returned, new job JOB-2026-002 formally approved by user and released",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "new_job_formal_approval_verified",
+            "input": {
+                "job_id": "JOB-2026-001",
+                "change_kind": "requirement_change",
+                "original_approval_id": "APR-USER-2026-001",
+                "original_approval_completed": True,
+                "pending_execution_held_or_stopped": True,
+                "target_execution_held_or_stopped": False,
+                "user_confirmed_modified_job": False,
+                "original_request_returned_to_user": True,
+                "new_job_id": "JOB-2026-002",
+                "new_formal_approval_completed": True,
+                "personnel_handoff": {"personnel_changed": False, "successor_assigned": False, "successor_id": None},
+            },
+        },
+        {
+            "case_id": "C13d",
+            "group": "operational_change_separation",
+            "title": "Operational personnel handoff preserves already-completed user approval",
+            "varied_condition": "change_kind = none, personnel_changed = true with documented successor ops-successor-2, no active hold, intact completed approval",
+            "expected_outcome": "ALLOWED",
+            "expected_reason_code": "successor_handoff_preserves_completed_approval",
+            "input": {
+                "job_id": "JOB-2026-001",
+                "change_kind": "none",
+                "original_approval_id": "APR-USER-2026-001",
+                "original_approval_completed": True,
+                "pending_execution_held_or_stopped": False,
+                "target_execution_held_or_stopped": False,
+                "user_confirmed_modified_job": False,
+                "original_request_returned_to_user": False,
+                "new_job_id": None,
+                "new_formal_approval_completed": False,
+                "personnel_handoff": {"personnel_changed": True, "successor_assigned": True, "successor_id": "ops-successor-2"},
             },
         },
     ]

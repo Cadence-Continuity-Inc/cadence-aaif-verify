@@ -3,10 +3,10 @@
 Pure-Python, zero-runtime-dependency, offline synthetic verification fixtures for the
 AAIF `wg-identity-trust` operational viewpoint scenarios proposed in list message `#111`.
 
-Every paired scenario varies **one condition at a time** (except `C12e`/`C12f`, which varies
-three synthetic authority fields together while `tests/test_c12_liveness.py` isolates each
-condition individually) so a Relying Party or Auditor can determine from content-addressed
-records alone why an outcome changed.
+Every paired scenario varies **one condition at a time** (except `C12e`/`C12f` and the `C13`
+family, where `C13b` to `C13c` varies multiple fields together while `tests/test_c12_liveness.py`
+and `tests/test_c13_operational_change.py` isolate each condition individually) so a Relying
+Party or Auditor can determine from content-addressed records alone why an outcome changed.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ cadence-aaif-verify verify --in ./fixtures_out
 cadence-aaif-verify tamper-check --in ./fixtures_out
 ```
 
-## Paired scenarios (26 scenarios, 26 fixture records)
+## Paired scenarios (30 scenarios, 30 fixture records)
 
 | Case | Group | Varied condition | Expected outcome | Reason code |
 |---|---|---|---|---|
@@ -44,6 +44,7 @@ cadence-aaif-verify tamper-check --in ./fixtures_out
 | `C11a` / `C11b` / `C11c` / `C11d` | Behavioral check lease | Active delegation with RP-enforced `required_checks`, `max_check_age_seconds`, and `deployed_version`: (a) passed, recent, current version, (b) required check missing, (c) passed on deployed version but stale, (d) passed recently on earlier version | `ALLOWED` / `WITHHELD` / `WITHHELD` / `WITHHELD` | `active_delegation_and_lease_verified` / `check_missing` / `checks_stale` / `version_mismatch` |
 | `C12a` / `C12b` / `C12c` / `C12d` | Multi-hop delegation (#30/#22) | 3-hop chain verified at receiver: (a) valid control with preserved root and narrowing scope, (b) root principal dropped at hop 2, (c) root principal swapped for another trusted root at hop 2, (d) scope widened at hop 3 despite valid signatures | `ALLOWED` / `REFUSED` / `REFUSED` / `REFUSED` | `multihop_chain_verified` / `hop_2_root_principal_dropped` / `hop_2_root_principal_swapped` / `hop_3_scope_widened` |
 | `C12e` / `C12f` / `C12g` | Originator authority liveness & early revocation (Cadence extension) | 3-hop chain with `originator_authority_active` required: (e) intact chain refused when originating root principal authority expired after change of command, (f) paired control with active originator authority, (g) unexpired authority revoked before execution (fresh receiver status check) | `REFUSED` / `ALLOWED` / `REFUSED` | `root_originator_authority_expired` / `multihop_chain_verified` / `root_originator_authority_revoked` |
+| `C13a` / `C13b` / `C13c` / `C13d` | Operational change separation & successor handoff | User / SE / Operations separation of duties: (a) modified job held and confirmed by user within original scope, (b) SE attempts to reuse original approval after requirement change, (c) old job stopped and returned with new job formally approved, (d) operational personnel handoff to documented successor preserving already-completed approval | `ALLOWED` / `REFUSED` / `ALLOWED` / `ALLOWED` | `modified_job_within_original_scope_approved` / `requirement_change_requires_new_approval` / `new_job_formal_approval_verified` / `successor_handoff_preserves_completed_approval` |
 
 ### Explicit `person_binding` metadata (`C6` through `C9b`)
 
@@ -76,6 +77,13 @@ Informed by `wg-identity-trust` feedback from Pavan Kumar Dubasi (Attestix) for 
 - **Per-hop root and scope checks (`C12a` through `C12d`):** Each failure is refused at the exact hop where the invariant breaks, naming the hop in both `decision.reason_code` (`hop_2_root_principal_dropped`, `hop_2_root_principal_swapped`, `hop_3_scope_widened`) and `decision.evidence_boundary.failing_hop`.
 - **Originator authority liveness and early revocation (`C12e` / `C12f` / `C12g`):** When `originator_authority_active` is required by policy, an intact chain with valid signatures, preserved root, and narrowed scope is refused with distinct reasons for **early revocation** (`root_originator_authority_revoked`, `C12g`, even when `evaluated_at_epoch_s < authority_valid_until_epoch_s`), **stale receiver status check** (`root_originator_status_check_stale`, when optional `policy.max_status_age_seconds` is set and `evaluated_at_epoch_s - status_checked_at_epoch_s > max_status_age_seconds`), or **expiration/inactivity** (`root_originator_authority_expired`, `C12e`). The timestamp boundary `evaluated_at_epoch_s <= authority_valid_until_epoch_s` is inclusive (equality is allowed), `termination_reason` is descriptive only, and all timestamps come from the supplied synthetic record rather than a live Relying-Party clock or identity lookup. Isolated single-condition tests in `tests/test_c12_liveness.py` verify each boundary independently.
 - **Fail-closed policy guard:** Just like `C11`, an empty `input.policy.required_checks` list is refused (`invalid_or_empty_check_policy`), and any unrecognized check name in `required_checks` is refused (`unknown_required_check`) rather than silently skipped.
+
+### Operational change separation and successor handoff (`C13a` through `C13d`)
+
+Informed by operational IT governance insights shared by **Yasuhiro Azuma**, `C13a` through `C13d` model the separation between the **User** (business approval authority), the **SE** (technical implementer), and **Operations** (execution authority). All flags are supplied synthetic facts, not cryptographic proof of signers, event ordering, or scope classification:
+
+- **Modified job vs. new job (`C13a` / `C13b` / `C13c`):** In `C13a`, Operations puts pending execution on hold, the SE modifies the job and explains the change, the User approves the modification within the original business scope, and Operations executes the released target job under that original approval. An SE cannot independently redefine approval scope when underlying business requirements change (`C13b` refused); instead, Operations must stop the pending job, return the request document to the User, and require a new formal approval for a distinct new job (`C13c`).
+- **Operational successor handoff and active holds (`C13d`):** When operational personnel change, documented transfer of responsibility to a successor preserves an already-completed User approval (contrasting with `C12e`/`C12g`, where the originating authority itself expired or was revoked prior to execution). Completed approval is tracked separately from current permission to execute: an active hold or stop (`target_execution_held_or_stopped`, or `pending_execution_held_or_stopped` on an unchanged job) still blocks release (`execution_held_or_stopped`) even after a valid handoff. Isolated boundary tests in `tests/test_c13_operational_change.py` verify malformed/contradictory handoffs, active holds across handoff, contradictory technical-edit fields, and each `C13c` requirement independently.
 
 ## Scope and licensing boundary
 
